@@ -6,6 +6,7 @@ import type { PageReader } from "./catalogue/storefrontHttp.js";
 import { createContext } from "./trpc.js";
 import { registerPhotoRoute } from "./storage/route.js";
 import { corsOrigins } from "./auth/origins.js";
+import { stripeRefundWebhook } from "./payments/refundWebhook.js";
 
 /**
  * The HTTP application, built apart from listening so that tests can drive the
@@ -26,5 +27,6 @@ export async function buildServer(opts: { logger?: boolean; readStorefrontPage?:
   });
 
   registerPhotoRoute(server);
+  await server.register(stripeRefundWebhook);
   return server;
 }

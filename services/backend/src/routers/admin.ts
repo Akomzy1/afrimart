@@ -7,7 +7,7 @@ import { prisma } from "../db.js";
 import { router, staffProcedure } from "../trpc.js";
 import { writeAudit, type AuditedAction } from "../auth/audit.js";
 import { CATALOGUE_AUTO_APPROVE_CONFIDENCE, STUCK_ORDER_HOURS } from "../config.js";
-import { collectedPaymentStatuses, computeHold, deductCarrierAdjustments, payoutAvailability, sellerPayoutRecord, sellerPayoutRecords, unpaidPayoutParcels } from "../payments/payout.js";
+import { collectedPaymentStatuses, computeHold, deductCarrierAdjustments, payoutAvailability, refundDiscrepancy, sellerPayoutRecord, sellerPayoutRecords, unpaidPayoutParcels } from "../payments/payout.js";
 import { computeScore, ladderFor, visibilityMultiplierFor } from "../quality/score.js";
 import { publishDraft, releaseReviewedFrames, staffDraft, staffDrafts } from "../catalogue/publication.js";
 import { availableFrame, cleanShelfUploads, reviewPhotos } from "../catalogue/photoRetention.js";
@@ -591,6 +591,7 @@ export const adminRouter = router({
       heldUntil: p.heldUntil,
       holdReason: p.holdReason,
       availability: payoutAvailability(p.paidAt, history.get(p.storeId), byPayout.get(p.id) ?? [], now),
+      refundDiscrepancy: refundDiscrepancy(byPayout.get(p.id)?.[0]),
     }));
     const heldPayouts = payoutRows.filter((p) => p.availability.blocked);
 

@@ -330,7 +330,11 @@ model Payment {
   order                 Order    @relation(fields: [orderId], references: [id])
   orderId               String   @unique
   buyerChargeCents      Int
-  stripePaymentIntentId String
+  stripePaymentIntentId String   @unique
+  /// Latest refund total read from the provider, in cents. Null means unknown.
+  providerRefundedCents Int?
+  /// An unfinished provider refresh blocks release until its retry succeeds.
+  refundSyncToken       String?
   status                String   @default("requires_payment")
   createdAt             DateTime @default(now())
   updatedAt             DateTime @updatedAt

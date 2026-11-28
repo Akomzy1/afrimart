@@ -10,6 +10,9 @@
  *   npm run verify:sign-in --workspace=@afrimart/backend
  */
 import Fastify from "fastify";
+import { mock } from "node:test";
+import Stripe from "stripe";
+import { stripeRefundWebhook } from "../payments/refundWebhook.js";
 import { buildServer } from "../app.js";
 import sharp from "sharp";
 import { TRPCError } from "@trpc/server";
@@ -661,6 +664,31 @@ try {
   const refundHold = "Refund needs finance review";
   const refundFunding = (status: string) => prisma.payment.update({ where: { id: funding.id }, data: { status } });
   const refundData = { buyerId: buyerOwner.id, orderId: payoutOrderId, reason: "damaged", status: "auto_approved" };
+  const stripe = new Stripe("sk_test_fixture", { maxNetworkRetries: 0 });
+  const signingSecret = "whsec_local_fixture";
+  const webhook = Fastify();
+  await webhook.register(stripeRefundWebhook, { stripe, signingSecret });
+  let stripeCents = 1500;
+  let failRead = false;
+  let delayNextRead: (() => Promise<void>) | undefined;
+  const chargeId = "ch_refundFixture";
+  const readCharge = mock.method(stripe.charges, "retrieve", async (requestedId: string) => {
+    if (requestedId !== chargeId || failRead) throw new Error("Unable to load test charge");
+    const cents = stripeCents;
+    const delay = delayNextRead;
+    delayNextRead = undefined;
+    if (delay) await delay();
+    return { id: chargeId, amount_captured: 10000, currency: "usd", paid: true, captured: true,
+      amount_refunded: cents, payment_intent: funding.stripePaymentIntentId, livemode: false };
+  });
+  function sendRefundEvent(eventId: string, snapshotCents: number, secret = signingSecret) {
+    const payload = JSON.stringify({ id: eventId, type: "charge.refunded", livemode: false, data: { object: {
+      id: chargeId, payment_intent: funding.stripePaymentIntentId, amount_refunded: snapshotCents,
+    } } });
+    const signature = stripe.webhooks.generateTestHeaderString({ payload, secret });
+    return webhook.inject({ method: "POST", url: "/webhooks/stripe/refunds", payload,
+      headers: { "content-type": "application/json", "stripe-signature": signature } });
+  }
   async function refundDenied(balance: { id: string }) {
     const result = await outcome(pay(balance));
     const report = await finance.admin.reconciliation();
@@ -679,6 +707,46 @@ try {
   check("an issued refund with unresolved responsibility holds its seller even when payment still says succeeded",
     await refundDenied(sellerBalance));
   await refundFunding("partially_refunded");
+  check("an older partial refund with an issued claim and no exact provider total still holds every seller",
+    await refundDenied(otherBalance));
+  check("a webhook with the wrong signature cannot refresh a payment",
+    (await sendRefundEvent("evt_invalid", 1500, "wrong-secret")).statusCode === 400 && readCharge.mock.callCount() === 0);
+  check("a signed provider refund refresh records the current charge total",
+    (await sendRefundEvent("evt_new", 1500)).statusCode === 204);
+  const difference = async () => (await finance.admin.reconciliation()).payouts.find((p) => p.id === otherBalance.id)?.refundDiscrepancy;
+  const mismatch = await difference();
+  check("finance sees the $5 gap between a $15 Stripe refund and a $10 issued claim and both sellers stay held",
+    mismatch?.differenceCents === 500 && mismatch.providerRefundedCents === 1500 && mismatch.issuedClaimCents === 1000 &&
+    await refundDenied(sellerBalance) && await refundDenied(otherBalance));
+  check("duplicate and out-of-order refund deliveries preserve the current provider total",
+    (await sendRefundEvent("evt_new", 1500)).statusCode === 204 && (await sendRefundEvent("evt_old", 1000)).statusCode === 204 &&
+    (await difference())?.differenceCents === 500);
+  let finishSlowRead!: () => void;
+  const delayed = new Promise<void>((resolve) => { finishSlowRead = resolve; });
+  const reading = new Promise<void>((resolve) => {
+    delayNextRead = () => { resolve(); return delayed; };
+  });
+  const slowDelivery = sendRefundEvent("evt_slow", 1500).then((res) => res.statusCode);
+  await reading;
+  stripeCents = 900;
+  try {
+    await sendRefundEvent("evt_corrected", 900);
+  } finally {
+    finishSlowRead();
+  }
+  check("an overlapping older refund read cannot overwrite a newer correction", await slowDelivery === 204 &&
+    (await difference())?.providerRefundedCents === 900);
+  check("issued claims exceeding the current provider total also hold the payout",
+    (await difference())?.differenceCents === -100 && await refundDenied(otherBalance));
+  stripeCents = 1000;
+  await sendRefundEvent("evt_matched", 1000);
+  failRead = true;
+  check("a provider failure blocks a previously matched payout until a retry succeeds",
+    (await sendRefundEvent("evt_retry", 1000)).statusCode === 503 && (await difference())?.refundSyncPending === true &&
+    await refundDenied(otherBalance));
+  failRead = false;
+  check("retrying the refund refresh clears the discrepancy", (await sendRefundEvent("evt_retry", 1000)).statusCode === 204 &&
+    (await difference()) === null);
   const recovered = (cents: number) => finance.admin.resolveRefundClaim({
     claimId: splitRefund.id, decision: "approve", recoveryTarget: "seller", recoveredCents: cents,
   });
@@ -700,7 +768,9 @@ try {
     !(await finance.admin.refundClaims()).some((c) => c.id === splitRefund.id) && (await pay(sellerBalance)).netCents === 550);
   const fullA = await newPayout(storeA.id, 300);
   const fullB = await newPayout(storeB.id, 200);
-  await refundFunding("refunded");
+  stripeCents = 10000;
+  check("a full provider refund updates the payment status", (await sendRefundEvent("evt_full", 10000)).statusCode === 204 &&
+    (await prisma.payment.findUniqueOrThrow({ where: { id: funding.id } })).status === "refunded");
   check("an incompletely accounted full refund holds both unpaid sellers", await refundDenied(fullA) && await refundDenied(fullB));
   const legacyRefund = await prisma.refundClaim.create({ data: { ...refundData, amountCents: 7000, refundedAt: new Date() } });
   await prisma.refundClaim.create({ data: { ...refundData, amountCents: 2000, shipmentId: remainingId, recoveryTarget: "carrier", refundedAt: new Date() } });
@@ -709,6 +779,7 @@ try {
   await finance.admin.resolveRefundClaim({ claimId: legacyRefund.id, decision: "approve", recoveryTarget: "platform" });
   check("carrier and platform liabilities on a fully refunded order leave both seller payouts releasable",
     (await pay(fullA)).netCents === 300 && (await pay(fullB)).netCents === 200);
+  await webhook.close();
 
   console.log("\n=== See all payouts: a fresh link, made on request, never stored ===");
   const asked2: string[] = [];

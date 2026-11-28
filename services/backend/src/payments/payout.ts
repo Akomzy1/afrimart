@@ -71,6 +71,7 @@ export const collectedPaymentStatuses = ["succeeded", "partially_refunded", "ref
 
 type PayoutParcel = {
   payoutId: string; orderStatus: string; paymentStatus: string | null; refundReview: boolean; deliveredAt: Date | null;
+  providerRefundedCents: number | null; issuedClaimCents: number; refundSyncPending: boolean;
 };
 
 // A release locks its payment, order, and parcels until settlement commits. The finance
@@ -79,14 +80,14 @@ export function unpaidPayoutParcels(db: Prisma.TransactionClient, lockPayoutId?:
   return db.$queryRaw<PayoutParcel[]>`
     SELECT p.id AS "payoutId", s."deliveredAt", o.status AS "orderStatus",
            pay.status AS "paymentStatus",
-           (refunds."sellerHold" OR CASE pay.status
-              WHEN 'partially_refunded' THEN refunds."issuedCents" = 0
-              WHEN 'refunded' THEN refunds."issuedCents" <> pay."buyerChargeCents"
-              ELSE false END) AS "refundReview"
+           refunds."sellerHold" AS "refundReview",
+           COALESCE(pay."providerRefundedCents", CASE WHEN pay.status = 'refunded' THEN pay."buyerChargeCents" END) AS "providerRefundedCents",
+           refunds."issuedCents"::double precision AS "issuedClaimCents",
+           pay."refundSyncToken" IS NOT NULL AS "refundSyncPending"
     FROM "Payout" p JOIN "Shipment" s ON s."orderId" = p."orderId" AND s."storeId" = p."storeId"
     JOIN "Order" o ON o.id = s."orderId"
     LEFT JOIN LATERAL (
-      SELECT status, "buyerChargeCents" FROM "Payment" WHERE "orderId" = p."orderId"
+      SELECT status, "buyerChargeCents", "providerRefundedCents", "refundSyncToken" FROM "Payment" WHERE "orderId" = p."orderId"
       ${lockPayoutId === undefined ? Prisma.empty : Prisma.sql`FOR SHARE`}
     ) pay ON true
     CROSS JOIN LATERAL (
@@ -113,6 +114,16 @@ export function unpaidPayoutParcels(db: Prisma.TransactionClient, lockPayoutId?:
   `;
 }
 
+export function refundDiscrepancy(parcel?: PayoutParcel) {
+  if (!parcel) return null;
+  const { providerRefundedCents, issuedClaimCents, refundSyncPending } = parcel;
+  const differenceCents = providerRefundedCents === null ? null : providerRefundedCents - issuedClaimCents;
+  if (refundSyncPending || (differenceCents === null ? parcel.paymentStatus === "partially_refunded" : differenceCents !== 0)) {
+    return { providerRefundedCents, issuedClaimCents, differenceCents, refundSyncPending };
+  }
+  return null;
+}
+
 export function payoutAvailability(paidAt: Date | null, record: SellerRecord | undefined, parcels: PayoutParcel[], now: Date) {
   if (paidAt) return { blocked: false, label: "Paid", eligibleAt: null };
   if (!parcels.length) return { blocked: true, label: "Missing seller shipment", eligibleAt: null };
@@ -121,7 +132,9 @@ export function payoutAvailability(paidAt: Date | null, record: SellerRecord | u
   if (!paymentStatus || !collectedPaymentStatuses.includes(paymentStatus)) {
     return { blocked: true, label: "Awaiting payment", eligibleAt: null };
   }
-  if (parcels[0]!.refundReview) return { blocked: true, label: "Refund needs finance review", eligibleAt: null };
+  if (parcels[0]!.refundReview || refundDiscrepancy(parcels[0])) {
+    return { blocked: true, label: "Refund needs finance review", eligibleAt: null };
+  }
   const deliveredAt = parcels.every((p) => p.deliveredAt)
     ? new Date(Math.max(...parcels.map((p) => p.deliveredAt!.getTime())))
     : null;

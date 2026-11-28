@@ -868,6 +868,12 @@ function Reconciliation() {
                 </td>
                 <td className="muted">
                   <div>{p.availability.label}</div>
+                  {p.refundDiscrepancy && <div>
+                    {p.refundDiscrepancy.refundSyncPending && <div>Awaiting an updated Stripe total</div>}
+                    Stripe refund total {p.refundDiscrepancy.providerRefundedCents === null ? "unknown" : money(p.refundDiscrepancy.providerRefundedCents)}
+                    {" · "}Issued claims {money(p.refundDiscrepancy.issuedClaimCents)}
+                    {p.refundDiscrepancy.differenceCents !== null && <> · Difference {money(p.refundDiscrepancy.differenceCents)}</>}
+                  </div>}
                   {p.availability.eligibleAt && <div>Eligible {new Date(p.availability.eligibleAt).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "long" })}</div>}
                   {(p.heldUntil || p.holdReason) && <div>Finance hold{p.heldUntil && ` until ${new Date(p.heldUntil).toLocaleString()}`}{p.holdReason && ` · ${p.holdReason}`}</div>}
                 </td>
