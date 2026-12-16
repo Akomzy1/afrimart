@@ -97,6 +97,8 @@ model Store {
   verifiedAt            DateTime?
   qualityScore          Float?
   payoutAccountId       String?
+  /// Contact email used for the original Stripe recipient creation request.
+  payoutSetupEmail      String?
   listings              Listing[]
   deliveryReceipts      DeliveryReceipt[]
   shipments             Shipment[]
@@ -207,6 +209,7 @@ model Review {
 }
 
 model Buyer {
+  checkouts CheckoutAttempt[]
   id            String         @id @default(cuid())
   email         String         @unique
   phone         String?
@@ -249,6 +252,7 @@ model CartItem {
 }
 
 model Order {
+  checkout CheckoutAttempt?
   id             String      @id @default(cuid())
   buyer          Buyer       @relation(fields: [buyerId], references: [id])
   buyerId        String
@@ -325,6 +329,24 @@ model ShipmentItem {
   @@index([shipmentId])
 }
 
+/// Holds the quoted parcel contents and stock reservation until Stripe settles or expires.
+model CheckoutAttempt {
+  id          String @id
+  buyer       Buyer @relation(fields: [buyerId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  buyerId     String
+  requestId   String
+  fingerprint String
+  sessionId   String @unique
+  totalCents  Int
+  snapshot    Json
+  status      String @default("open")
+  orderId     String? @unique
+  order       Order? @relation(fields: [orderId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  createdAt   DateTime @default(now())
+
+  @@unique([buyerId, requestId])
+}
+
 model Payment {
   id                    String   @id @default(cuid())
   order                 Order    @relation(fields: [orderId], references: [id])
@@ -357,6 +379,12 @@ model Payout {
   adjustmentsCents   Int       @default(0)
   scheduledFor       DateTime?
   paidAt             DateTime?
+  /// A prepared transfer keeps its net amount and seller destination across retries.
+  transferDestination String?
+  transferRequestKey  String?
+  transferDeductions  Json?
+  refundOffsets       RefundPayoutOffset[]
+  stripeTransferId    String? @unique
   /// The note posted to the seller's AfriMart thread when this was paid.
   message            SellerMessage?
   createdAt          DateTime  @default(now())
@@ -489,6 +517,9 @@ model RefundClaim {
   shipmentId      String?
   reason          String
   amountCents     Int
+  fullOrder       Boolean  @default(false)
+  reportedAmountCents Int?
+  payoutOffsets   RefundPayoutOffset[]
   /// QC-3 — "item" (goods that arrived wrong; photo required) or "parcel"
   /// (it never arrived; no photo, always reviewed).
   kind            String    @default("item")
@@ -510,6 +541,18 @@ model RefundClaim {
 
   @@index([buyerId, createdAt])
   @@index([orderId])
+}
+
+model RefundPayoutOffset {
+  claimId     String
+  payoutId    String
+  amountCents Int
+  createdAt   DateTime @default(now())
+  claim       RefundClaim @relation(fields: [claimId], references: [id], onDelete: Cascade)
+  payout      Payout @relation(fields: [payoutId], references: [id], onDelete: Cascade)
+
+  @@id([claimId, payoutId])
+  @@index([payoutId])
 }
 
 enum CatalogueDraftStatus {

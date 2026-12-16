@@ -67,8 +67,8 @@ The last pre-takeover commit, `e68b41b`, records [the seller onboarding and visi
 
 | Area | Current implementation | Remaining work |
 |---|---|---|
-| Payments | Split/hold calculations, placeholder payment IDs, local refunds; an Express dashboard-link adapter exists | Stripe Connect onboarding, checkout collection, signed webhooks, transfers and real refunds |
-| Shipping and tax | Local carrier quotes, basic address checks, estimated tax | EasyPost rates/labels/tracking and Stripe Tax |
+| Payments | Hosted test checkout, split/hold calculations, test-mode claim refunds, refund webhooks, test-mode Connect onboarding and transfers, Express dashboard links | Live checkout, onboarding, transfers and claim refunds |
+| Shipping and tax | EasyPost checkout rates, local cart estimates, basic address checks, estimated tax | EasyPost label purchase and tracking, Stripe Tax |
 | Seller onboarding | Registration, verified phones, invitations, kits, private shelf capture, extraction, Shopify, WooCommerce and Product JSON-LD import, and seller/staff catalogue review | Live shelf-extraction provider evaluation |
 | Cook and matching | Scripted recipe-to-cart; no Anthropic or Voyage connection | Model-backed assistance and canonical matching |
 | Notifications | Outbox/templates, local email, merchant browser push and verified-phone SMS fallback, configurable Twilio sender | Live email, production push keys and provisioned SMS service |
@@ -81,6 +81,8 @@ On November 23, 2026, a read-only pilot against TransAfrican Food Store’s publ
 The Shopify connector passed the local two-variant browser test and a query against Shopify’s public demo API. Two public merchant storefronts returned HTTP 403 during the live check. Live variant prices and repeat imports still need verification with a participating Shopify merchant.
 
 Adding environment variables alone does not complete the missing integrations. Parts 1, 2a and 2b of the onboarding plan are implemented. Part 2c covers real-store evaluation and launch calibration. Keep Phase 2/3 work out of this pass.
+
+For carrier quotes, set `EASYPOST_API_KEY` and `EASYPOST_ORIGINS` in `services/backend/.env` and restart the backend. Start with an EasyPost test key. The origins setting is a JSON object keyed by AfriMart store ID. Each entry contains the seller's actual ship-from `street`, `city`, `state` and `zip`. See `.env.example` for the format. Checkout uses the entered US delivery address and the routed parcel's packed dimensions and weight. It checks the selected service and price again before payment. Cart previews use estimates. Local development also uses estimates when both settings are empty. [EasyPost rate API](https://docs.easypost.com/docs/shipments/rates)
 
 Seller registration starts at `http://localhost:3001/onboarding`. Staff use the operations console's Onboarding tab to create a store, issue an invitation, record a kit and approve a seller. Set `NEXT_PUBLIC_MERCHANT_URL` in the ops app for invitation links when deploying. Self-service stores get a provisional active hub; staff confirm or change it before launch. Phone verification does not grant seller approval. The migration requires existing store sessions to sign in again so verification can be recorded; buyer and staff sessions are unchanged.
 
@@ -95,3 +97,11 @@ Validation commands: `npm run typecheck`, `npm test`, and the database-backed `v
 Merchant order alerts queue one fallback text per store and order when push is unavailable or fails. The backend worker retries temporary SMS failures while a parcel still awaits the seller. Development texts go to the local SMS directory. Run `npm run verify:merchant-alerts --workspace=@afrimart/backend` against a migrated local database with a hub to exercise the fallback using test senders.
 
 To enable browser push, apply the backend migrations and generate a stable signing pair with `npx web-push generate-vapid-keys`. Set `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY` and a contact URI in `VAPID_SUBJECT` in the backend environment. Restart the backend. On HTTPS or localhost, a signed-in seller can choose **Enable order alerts on this device** in Orders and grant notification permission. On iPhone, open the installed home-screen app first. Opt-out is per device. Signing out or letting the session expire stops new alerts for that session. Rotating the key pair requires sellers to reconnect their devices.
+
+Finance can release eligible seller payouts from Reconciliation. Positive payouts require a Stripe test key, a connected seller account with transfers enabled, and sufficient sandbox funds. If confirmation is interrupted, use **Check transfer** on the same payout. AfriMart checks the original transfer before sending a seller notice.
+
+US sellers open **Messages → AfriMart → Set up payouts** in the merchant app. Stripe collects the seller’s details in its test environment. The app checks the account on return and offers **Continue setup** when Stripe still needs information. Set `MERCHANT_APP_URL` to the merchant origin for Stripe’s return and refresh links. Local development uses `http://localhost:3001`.
+
+Buyer checkout collects the server-quoted USD total through Stripe hosted Checkout in test mode. Set `BUYER_APP_URL` to the buyer origin for Stripe's return link. Forward `checkout.session.completed` and `checkout.session.expired` to the same platform webhook as refunds. Completion creates the order and seller alerts. Expiration releases the reserved stock.
+
+Finance refund approval uses the linked USD Stripe sandbox payment. A retry checks Stripe for the same claim before creating a refund. The backend records a successful Stripe receipt and queues the buyer notice together. Forward `refund.created`, `refund.updated`, `refund.failed` and `charge.refunded` to `/webhooks/stripe/refunds` for asynchronous confirmations and reconciliation.

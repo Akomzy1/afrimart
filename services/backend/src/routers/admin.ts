@@ -1,6 +1,7 @@
+import { checkOrderRefund, offsetRefund, remainingOrderCharge } from "../quality/fullOrderRefund.js";
 import { releaseReservations } from "../catalogue/delivery.js";
 import { z } from "zod";
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { TRPCError } from "@trpc/server";
 import type { Payout, Prisma } from "@prisma/client";
 import { prisma } from "../db.js";
@@ -15,6 +16,9 @@ import { refundClaim } from "../quality/claimService.js";
 import { claimRef } from "../quality/claims.js";
 import { CONTROLLED_CATEGORY_LABEL, isHomeTier } from "../quality/listingStandards.js";
 import { parsePhotoPath, signedPhotoUrl } from "../storage/access.js";
+import Stripe from "stripe";
+import { connectedStatus } from "../payments/connect.js";
+import { confirmSellerTransfer, createSellerTransfer, findSellerTransfer, requirePayoutStripe } from "../payments/transfers.js";
 import { postPayoutMessage } from "../payments/payoutMessage.js";
 import { licenceState } from "../quality/licence.js";
 import { normalisePhone } from "../auth/signInCodes.js";
@@ -31,12 +35,29 @@ const isPhotoPath = (v: string | null): v is string => v !== null && parsePhotoP
 const idInput = z.object({ id: z.string() });
 
 async function lockUnpaidPayout(tx: Prisma.TransactionClient, id: string) {
-  const [payout] = await tx.$queryRaw<Pick<Payout, "storeId" | "orderId" | "status" | "heldUntil" | "netCents" | "paidAt">[]>`
-    SELECT "storeId", "orderId", "status", "heldUntil", "netCents", "paidAt" FROM "Payout" WHERE "id" = ${id} FOR UPDATE
-  `;
+  await tx.$queryRaw`SELECT o.id FROM "Order" o JOIN "Payout" p ON p."orderId" = o.id WHERE p.id = ${id} FOR UPDATE OF o`;
+  await tx.$queryRaw`SELECT id FROM "Payout" WHERE id = ${id} FOR UPDATE`;
+  const payout = await tx.payout.findUnique({ where: { id } });
   if (!payout) throw new TRPCError({ code: "NOT_FOUND", message: "No such payout." });
+  if (payout.status === "settled_by_refund") throw new TRPCError({ code: "BAD_REQUEST", message: "This payout was settled by refund recovery." });
   if (payout.paidAt) throw new TRPCError({ code: "BAD_REQUEST", message: "That payout has already been paid." });
   return payout;
+}
+
+async function checkReleaseEligibility(tx: Prisma.TransactionClient, payout: Payout) {
+  await tx.$queryRaw`SELECT id FROM "Order" WHERE id = ${payout.orderId} FOR SHARE`;
+  const parcels = await unpaidPayoutParcels(tx, payout.id);
+  const availability = payoutAvailability(null, await sellerPayoutRecord(tx, payout.storeId), parcels, new Date());
+  if (availability.blocked) {
+    const message = availability.eligibleAt ? `This payout is held until ${availability.eligibleAt.toISOString()}.` : availability.label;
+    throw new TRPCError({ code: "BAD_REQUEST", message });
+  }
+}
+
+async function sellerDestination(tx: Prisma.TransactionClient, storeId: string) {
+  const store = await tx.store.findUniqueOrThrow({ where: { id: storeId }, select: { payoutAccountId: true } });
+  if (!store.payoutAccountId) throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Connect the seller's Stripe account before releasing this payout." });
+  return store.payoutAccountId;
 }
 
 const controlledCategoryInput = z.enum(["meat", "poultry", "fish", "dairy"]);
@@ -552,7 +573,7 @@ export const adminRouter = router({
         where: { payment: { is: collectedPayment } },
         _sum: { shippingCents: true, taxCents: true },
       }),
-      prisma.payout.findMany({ include: { store: { select: { name: true } } } }),
+      prisma.payout.findMany({ include: { refundOffsets: { select: { amountCents: true } }, store: { select: { name: true } } } }),
       prisma.carrierAdjustment.findMany({ include: { store: { select: { name: true } } } }),
       prisma.payment.aggregate({
         where: collectedPayment,
@@ -590,9 +611,13 @@ export const adminRouter = router({
       status: p.status,
       heldUntil: p.heldUntil,
       holdReason: p.holdReason,
-      availability: payoutAvailability(p.paidAt, history.get(p.storeId), byPayout.get(p.id) ?? [], now),
+      refundOffsetCents: p.refundOffsets.reduce((sum, offset) => sum + offset.amountCents, 0),
+      availability: p.status === "settled_by_refund" ? { blocked: false, label: "Settled by refund", eligibleAt: null } : payoutAvailability(p.paidAt, history.get(p.storeId), byPayout.get(p.id) ?? [], now),
+      transferPending: !!p.transferRequestKey && !p.paidAt,
+      stripeTransferId: p.stripeTransferId,
       refundDiscrepancy: refundDiscrepancy(byPayout.get(p.id)?.[0]),
     }));
+    const refundOffsetCents = payoutRows.reduce((sum, p) => sum + p.refundOffsetCents, 0);
     const heldPayouts = payoutRows.filter((p) => p.availability.blocked);
 
     return {
@@ -616,7 +641,8 @@ export const adminRouter = router({
        * sellers sold. A non-zero figure here means a payout and its order have
        * drifted apart, which is the one thing this screen must never hide.
        */
-      reconciliationDriftCents: sellerGrossCents - (sellerNetCents + commissionCents + fulfilmentFeeCents + deductedCents),
+      refundOffsetCents,
+      reconciliationDriftCents: sellerGrossCents - (sellerNetCents + commissionCents + fulfilmentFeeCents + deductedCents + refundOffsetCents),
       adjustments: adjustments.map((a) => ({
         id: a.id,
         carrierReference: a.carrierReference,
@@ -649,6 +675,7 @@ export const adminRouter = router({
     .mutation(async ({ input, ctx }) => {
       return prisma.$transaction(async (tx) => {
         const before = await lockUnpaidPayout(tx, input.payoutId);
+        if (before.transferRequestKey) throw new TRPCError({ code: "CONFLICT", message: "Check the pending Stripe transfer before changing this hold." });
         const after = await tx.payout.update({
           where: { id: input.payoutId },
           data: { heldUntil: input.until, holdReason: input.reason, status: "held" },
@@ -668,37 +695,87 @@ export const adminRouter = router({
   releasePayout: staffProcedure("finance:write")
     .input(z.object({ payoutId: z.string(), note: z.string().optional() }))
     .mutation(async ({ input, ctx }) => {
-      return prisma.$transaction(async (tx) => {
-        const before = await lockUnpaidPayout(tx, input.payoutId);
-        // Wait for any refund approval on this order before taking the eligibility snapshot.
-        await tx.$queryRaw`SELECT id FROM "Order" WHERE id = ${before.orderId} FOR SHARE`;
-        const parcels = await unpaidPayoutParcels(tx, input.payoutId);
-        const availability = payoutAvailability(before.paidAt, await sellerPayoutRecord(tx, before.storeId), parcels, new Date());
-        if (availability.blocked) {
-          const message = availability.eligibleAt ? `This payout is held until ${availability.eligibleAt.toISOString()}.` : availability.label;
-          throw new TRPCError({ code: "BAD_REQUEST", message });
+      // Commit a stable amount, destination and request key before any external write.
+      // A lost response or failed database commit can then be reconciled on retry.
+      await prisma.$transaction(async (tx) => {
+        const payout = await lockUnpaidPayout(tx, input.payoutId);
+        if (payout.transferRequestKey) {
+          if (payout.netCents > 0 && !payout.transferDestination) {
+            const destination = await sellerDestination(tx, payout.storeId);
+            await tx.payout.update({ where: { id: payout.id }, data: { transferDestination: destination } });
+          }
+          return;
         }
-        const settlement = await deductCarrierAdjustments(tx, before.storeId, input.payoutId, before.netCents);
-        const after = await tx.payout.update({
-          where: { id: input.payoutId },
-          data: {
-            heldUntil: null, holdReason: null, status: "released", paidAt: new Date(),
-            netCents: settlement.payableCents, adjustmentsCents: { increment: settlement.deductedCents },
-          },
-        });
-        // The seller learns of it in their AfriMart thread, in the same
-        // transaction: a payout cannot be marked paid without the note.
+        await checkReleaseEligibility(tx, payout);
+        const settlement = await deductCarrierAdjustments(tx, payout.storeId, payout.id, payout.netCents);
+        let destination: string | null = null;
+        if (settlement.payableCents > 0) {
+          requirePayoutStripe();
+          destination = await sellerDestination(tx, payout.storeId);
+        }
+        await tx.payout.update({ where: { id: payout.id }, data: {
+          transferDestination: destination, transferRequestKey: randomUUID(), transferDeductions: settlement.deductions,
+          netCents: settlement.payableCents, adjustmentsCents: { increment: settlement.deductedCents },
+        } });
+      });
+
+      const result = await prisma.$transaction(async (tx) => {
+        const before = await lockUnpaidPayout(tx, input.payoutId);
+        let stripeTransferId: string | null = null;
+        if (before.netCents > 0) {
+          const stripe = requirePayoutStripe();
+          if (!before.transferDestination) throw new TRPCError({ code: "CONFLICT", message: "Retry to prepare the corrected transfer." });
+          const destination = before.transferDestination;
+          const request = { payoutId: before.id, destination, cents: before.netCents, requestKey: before.transferRequestKey! };
+          // An accepted transfer must be recorded even if a refund arrived after it.
+          // Look it up by payout as Stripe's idempotency keys have limited retention.
+          let existing;
+          try {
+            existing = await findSellerTransfer(stripe, request);
+          } catch (error) {
+            if (error instanceof TRPCError) throw error;
+            throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "Could not check Stripe. Retry this payout to confirm its transfer." });
+          }
+          if (!existing) {
+            // A lost Stripe response can leave a transfer in flight. Keep its
+            // original amount and request key until the outcome is confirmed.
+            await checkReleaseEligibility(tx, before);
+            const status = await connectedStatus(stripe, destination, before.storeId);
+            if (!status.canTransfer) throw new TRPCError({ code: "PRECONDITION_FAILED",
+              message: "Stripe has not enabled transfers for this seller. Check their payout setup before retrying." });
+            try {
+              existing = await createSellerTransfer(stripe, request);
+            } catch (error) {
+              if (error instanceof Stripe.errors.StripeInvalidRequestError && (error.statusCode === 400 || error.statusCode === 404)) {
+                // Stripe definitively declined this create. Allow a corrected account
+                // or replenished balance to start a fresh, idempotent request.
+                await tx.payout.update({ where: { id: before.id }, data: { transferRequestKey: randomUUID(), transferDestination: null } });
+                return { error: "Stripe declined this transfer. Check the connected account and available test balance, then retry." } as const;
+              }
+              throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "Stripe transfer confirmation is pending. Retry this payout to reconcile it." });
+            }
+          }
+          stripeTransferId = confirmSellerTransfer(existing, request);
+        } else {
+          await checkReleaseEligibility(tx, before);
+        }
+        const after = await tx.payout.update({ where: { id: before.id }, data: {
+          heldUntil: null, holdReason: null, status: "released", paidAt: new Date(), stripeTransferId,
+        } });
+        const deductions = z.array(z.object({ adjustmentId: z.string(), cents: z.number().int() })).parse(before.transferDeductions);
+        const originalNet = before.netCents + deductions.reduce((total, part) => total + part.cents, 0);
         await postPayoutMessage(tx, after, after.paidAt!);
         await writeAudit(tx, ctx.staff, {
-          action: "payout.release",
-          subjectType: "payout",
-          subjectId: input.payoutId,
-          before: { status: before.status, heldUntil: before.heldUntil, paidAt: before.paidAt, netCents: before.netCents },
-          after: { status: after.status, heldUntil: null, paidAt: after.paidAt, netCents: after.netCents, deductions: settlement.deductions },
+          action: "payout.release", subjectType: "payout", subjectId: before.id,
+          before: { status: before.status, heldUntil: before.heldUntil, netCents: originalNet },
+          after: { status: after.status, heldUntil: null, paidAt: after.paidAt, netCents: after.netCents,
+            deductions, stripeTransferId },
           note: input.note,
         });
-        return after;
-      });
+        return { payout: after } as const;
+      }, { timeout: 35000 });
+      if (result.error) throw new TRPCError({ code: "BAD_REQUEST", message: result.error });
+      return result.payout;
     }),
 
   /**
@@ -754,7 +831,7 @@ export const adminRouter = router({
           { recoveryTarget: "seller", recoveredCents: { lt: prisma.refundClaim.fields.amountCents } },
         ] },
       ] },
-      include: { buyer: { select: { email: true } }, items: { include: { shipmentItem: true } } },
+      include: { payoutOffsets: { select: { amountCents: true } }, buyer: { select: { email: true } }, items: { include: { shipmentItem: true } } },
       orderBy: { createdAt: "asc" },
       take: 200,
     });
@@ -767,6 +844,13 @@ export const adminRouter = router({
     });
     const shipmentById = new Map(shipments.map((s) => [s.id, s]));
 
+    const orderIds = claims.filter(c => c.status === "manual_review").map(c => c.orderId);
+    const [payments, decisions] = await Promise.all([
+      prisma.payment.findMany({ where: { orderId: { in: orderIds } } }),
+      prisma.refundClaim.findMany({ where: { orderId: { in: orderIds } },
+        select: { id: true, orderId: true, status: true, refundedAt: true, fullOrder: true, amountCents: true } }),
+    ]);
+    const paymentByOrder = new Map(payments.map(p => [p.orderId, p]));
     return claims.map((c) => {
       const shipment = c.shipmentId ? shipmentById.get(c.shipmentId) : undefined;
       return {
@@ -778,6 +862,12 @@ export const adminRouter = router({
         reason: c.reason,
         note: c.note,
         amountCents: c.amountCents,
+        fullOrder: c.fullOrder,
+        fullOrderAmountCents: c.status === "manual_review" ? remainingOrderCharge(paymentByOrder.get(c.orderId) ?? null,
+          decisions.filter(d => d.orderId === c.orderId), c.id) : null,
+        reportedAmountCents: c.reportedAmountCents ?? c.amountCents,
+        payoutOffsetCents: c.payoutOffsets.reduce((total, offset) => total + offset.amountCents, 0),
+        remainingRecoveryCents: c.recoveryTarget === "seller" ? c.amountCents - c.recoveredCents : null,
         /**
          * Whether there are photos, not the photos: they are private, and opening
          * them is its own audited step (`claimPhotoLinks`).
@@ -876,7 +966,9 @@ export const adminRouter = router({
         claimId: z.string(),
         decision: z.enum(["approve", "reject"]),
         recoveryTarget: z.enum(["seller", "carrier", "platform"]).optional(),
-        recoveredCents: z.number().int().min(0).default(0),
+        recoveredCents: z.number().int().min(0).optional(),
+        fullOrder: z.boolean().optional(),
+        expectedRefundCents: z.number().int().positive().optional(),
         note: z.string().optional(),
       }),
     )
@@ -886,6 +978,33 @@ export const adminRouter = router({
           WHERE c.id = ${input.claimId} FOR UPDATE OF o`;
         const before = await tx.refundClaim.findUnique({ where: { id: input.claimId } });
         if (!before) throw new TRPCError({ code: "NOT_FOUND", message: "No such claim." });
+        const expand = input.fullOrder === true && !before.fullOrder;
+        let amountCents = before.amountCents;
+        if (expand) {
+          if (before.status !== "manual_review" || before.refundedAt || input.decision !== "approve") {
+            throw new TRPCError({ code: "CONFLICT", message: "Only a report awaiting review can become a full-order refund." });
+          }
+          const payment = await tx.payment.findUnique({ where: { orderId: before.orderId } });
+          const claims = await tx.refundClaim.findMany({ where: { orderId: before.orderId } });
+          const remaining = remainingOrderCharge(payment, claims, before.id);
+          if (remaining === null || remaining !== input.expectedRefundCents) {
+            throw new TRPCError({ code: "CONFLICT", message: "Refresh the report and review the remaining charge before approving." });
+          }
+          amountCents = remaining;
+        }
+        if (input.decision === "approve" && !before.refundedAt) await checkOrderRefund(tx, before.orderId, before.id);
+        if (before.fullOrder && input.fullOrder && before.status === "approved" &&
+            before.recoveryTarget === input.recoveryTarget && input.expectedRefundCents === before.amountCents &&
+            input.recoveredCents !== undefined && input.recoveredCents < before.recoveredCents) {
+          const offsets = await tx.refundPayoutOffset.aggregate({ where: { claimId: before.id }, _sum: { amountCents: true } });
+          if (input.recoveredCents === before.recoveredCents - (offsets._sum.amountCents ?? 0)) return before;
+        }
+        const recoveredCents = input.recoveredCents ?? (before.fullOrder ? before.recoveredCents : 0);
+        // Repeated approval after a timeout reuses the decision and its receipt.
+        if (input.decision === "approve" && before.status === "approved" &&
+            before.recoveryTarget === (input.recoveryTarget ?? null) && before.recoveredCents === recoveredCents) {
+          return before;
+        }
         const updatingRecovery = before.status === "approved" && before.refundedAt !== null;
         const recoveryOpen = !["carrier", "platform"].includes(before.recoveryTarget ?? "") &&
           (before.recoveryTarget !== "seller" || before.recoveredCents < before.amountCents);
@@ -895,13 +1014,13 @@ export const adminRouter = router({
         if (input.decision === "reject" && (before.refundedAt || before.status === "approved" || before.status === "auto_approved")) {
           throw new TRPCError({ code: "BAD_REQUEST", message: "An approved refund cannot be rejected." });
         }
-        if (input.recoveredCents > before.amountCents || input.recoveredCents < before.recoveredCents ||
-            (input.recoveredCents > 0 && (!input.recoveryTarget || input.decision !== "approve")) ||
+        if (recoveredCents > amountCents || recoveredCents < before.recoveredCents ||
+            (recoveredCents > 0 && (!input.recoveryTarget || input.decision !== "approve")) ||
             (before.recoveredCents > 0 && before.recoveryTarget && input.recoveryTarget !== before.recoveryTarget)) {
           throw new TRPCError({ code: "BAD_REQUEST", message: "Record the total recovered from the same party, up to the refund amount." });
         }
         if (updatingRecovery && (!input.recoveryTarget ||
-            (input.recoveryTarget === before.recoveryTarget && input.recoveredCents === before.recoveredCents))) {
+            (input.recoveryTarget === before.recoveryTarget && recoveredCents === before.recoveredCents))) {
           throw new TRPCError({ code: "BAD_REQUEST", message: "Update the responsibility or the total recovered." });
         }
         const after = await tx.refundClaim.update({
@@ -909,7 +1028,8 @@ export const adminRouter = router({
           data: {
             status: input.decision === "approve" ? "approved" : "rejected",
             recoveryTarget: input.recoveryTarget,
-            recoveredCents: input.recoveredCents,
+            recoveredCents,
+            ...(expand ? { fullOrder: true, amountCents, reportedAmountCents: before.amountCents } : {}),
             resolvedAt: new Date(),
           },
         });
@@ -917,30 +1037,30 @@ export const adminRouter = router({
           action: updatingRecovery ? "refund.recovery_recorded" : input.decision === "approve" ? "refund.approve" : "refund.reject",
           subjectType: "refund",
           subjectId: input.claimId,
-          before: { status: before.status, recoveryTarget: before.recoveryTarget, recoveredCents: before.recoveredCents },
-          after: { status: after.status, recoveryTarget: after.recoveryTarget, recoveredCents: after.recoveredCents },
+          before: { amountCents: before.amountCents, fullOrder: before.fullOrder, status: before.status, recoveryTarget: before.recoveryTarget, recoveredCents: before.recoveredCents },
+          after: { amountCents: after.amountCents, fullOrder: after.fullOrder, status: after.status, recoveryTarget: after.recoveryTarget, recoveredCents: after.recoveredCents },
           note: input.note,
         });
-        if (!updatingRecovery && input.decision === "approve" && input.recoveryTarget && input.recoveredCents > before.recoveredCents) {
+        if (!updatingRecovery && input.decision === "approve" && input.recoveryTarget && recoveredCents > before.recoveredCents) {
           await writeAudit(tx, ctx.staff, {
             action: "refund.recovery_recorded",
             subjectType: "refund",
             subjectId: input.claimId,
-            after: { recoveryTarget: input.recoveryTarget, recoveredCents: input.recoveredCents },
+            after: { recoveryTarget: input.recoveryTarget, recoveredCents },
           });
         }
+        if (after.fullOrder && after.refundedAt && after.recoveryTarget === "seller") await offsetRefund(tx, after.id);
         return after;
       }).then(async (after) => {
         if (input.decision !== "approve") return after;
         try {
-          const { refundedAt } = await refundClaim(after.id);
-          return { ...after, refundedAt };
+          await refundClaim(after.id);
+          return await prisma.refundClaim.findUniqueOrThrow({ where: { id: after.id } });
         } catch (e) {
-          // The decision stands, audited. The refund did not go, and nothing
-          // may say it did: tell the operator so they can approve again.
+          // A timeout can follow provider acceptance. The same claim is safe to retry.
           throw new TRPCError({
             code: "INTERNAL_SERVER_ERROR",
-            message: `Approved, but the refund could not be issued (${e instanceof Error ? e.message : "unknown error"}). Approve again to retry.`,
+            message: `Approved, but the refund is not confirmed (${e instanceof Error ? e.message : "unknown error"}). Approve again to retry.`,
           });
         }
       });

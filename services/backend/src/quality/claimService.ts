@@ -1,8 +1,15 @@
+import { offsetRefund } from "./fullOrderRefund.js";
 import { prisma } from "../db.js";
-import { refundIssuer } from "../payments/refunds.js";
+import type Stripe from "stripe";
+import { confirmedRefund, refundIssuer, type RefundReceipt } from "../payments/refunds.js";
 import { queueRefundIssued } from "../notifications/pipeline.js";
 import { drain } from "../notifications/outbox.js";
 import { claimRef } from "./claims.js";
+
+const loadClaim = (claimId: string) => prisma.refundClaim.findUniqueOrThrow({
+  where: { id: claimId }, include: { buyer: true, items: { include: { shipmentItem: true } } },
+});
+type Claim = Awaited<ReturnType<typeof loadClaim>>;
 
 /**
  * Issue the refund for a claim, once.
@@ -22,23 +29,40 @@ import { claimRef } from "./claims.js";
  * nothing says the buyer has been paid, and the claim stays in the queue
  * where operations can see it.
  */
-export async function refundClaim(claimId: string): Promise<{ refundedAt: Date; alreadyRefunded: boolean }> {
-  const claim = await prisma.refundClaim.findUniqueOrThrow({
-    where: { id: claimId },
-    include: { buyer: true, items: { include: { shipmentItem: true } } },
-  });
-  if (claim.refundedAt) return { refundedAt: claim.refundedAt, alreadyRefunded: true };
-  if (claim.status === "rejected") throw new Error("A rejected claim cannot be refunded.");
+export async function refundClaim(claimId: string) {
+  const claim = await loadClaim(claimId);
+  if (claim.refundedAt) return { refundedAt: claim.refundedAt, refundId: claim.refundId, alreadyRefunded: true };
+  if (!["approved", "auto_approved"].includes(claim.status)) throw new Error("Only an approved claim can be refunded.");
+  const payment = await prisma.payment.findUnique({ where: { orderId: claim.orderId },
+    select: { stripePaymentIntentId: true, buyerChargeCents: true } });
+  const receipt = await refundIssuer.issue({ claimId: claim.id, orderId: claim.orderId, amountCents: claim.amountCents, payment });
+  return recordReceipt(claim, receipt);
+}
 
-  const receipt = await refundIssuer.issue({ claimId: claim.id, orderId: claim.orderId, amountCents: claim.amountCents });
+/** A pending Stripe refund can succeed after Finance closes the page. A webhook
+ * may record an existing receipt, but must never initiate a refund. */
+export async function confirmRefundEvent(stripe: Stripe, refundId: string, claimId: string, orderId: string, payment: {
+  stripePaymentIntentId: string; buyerChargeCents: number;
+}) {
+  const claim = await prisma.refundClaim.findFirst({ where: { id: claimId, orderId, refundedAt: null,
+    status: { in: ["approved", "auto_approved"] } }, include: { buyer: true, items: { include: { shipmentItem: true } } } });
+  if (!claim) return;
+  const refund = await stripe.refunds.retrieve(refundId);
+  if (refund.status !== "succeeded") return;
+  const receipt = confirmedRefund(refund, { claimId, orderId, amountCents: claim.amountCents, payment });
+  await recordReceipt(claim, receipt);
+}
 
-  await prisma.$transaction(async (tx) => {
+async function recordReceipt(claim: Claim, receipt: RefundReceipt) {
+  const recorded = await prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM "Order" WHERE id = ${claim.orderId} FOR UPDATE`;
     // Guarded so two concurrent callers cannot both record (and email) a refund.
     const marked = await tx.refundClaim.updateMany({
       where: { id: claim.id, refundedAt: null },
       data: { refundedAt: receipt.issuedAt, refundId: receipt.refundId },
     });
-    if (marked.count === 0) return;
+    if (marked.count === 0) return false;
+    if (claim.fullOrder) await offsetRefund(tx, claim.id);
     await queueRefundIssued(tx, {
       claimId: claim.id,
       orderId: claim.orderId,
@@ -53,11 +77,12 @@ export async function refundClaim(claimId: string): Promise<{ refundedAt: Date; 
         quantityLine: `${i.shipmentItem.quantity} × $${(i.shipmentItem.unitPriceCents / 100).toFixed(2)}`,
       })),
     });
+    return true;
   });
 
   // Sent after the commit, like every other notification.
-  await drain().catch(() => undefined);
+  if (recorded) await drain(1, `email:refund-issued:${claim.id}`).catch(() => undefined);
 
-  const after = await prisma.refundClaim.findUniqueOrThrow({ where: { id: claim.id }, select: { refundedAt: true } });
-  return { refundedAt: after.refundedAt!, alreadyRefunded: false };
+  const after = await prisma.refundClaim.findUniqueOrThrow({ where: { id: claim.id }, select: { refundedAt: true, refundId: true } });
+  return { refundedAt: after.refundedAt!, refundId: after.refundId, alreadyRefunded: !recorded };
 }

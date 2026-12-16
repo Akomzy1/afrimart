@@ -75,6 +75,7 @@ export async function route(
     const weightOz = group.reduce((sum, l) => sum + l.listing.shippingWeightOz * l.quantity, 0);
     const dimensions = parcelDimensions(group);
     const spec = {
+      storeId: head.storeId,
       fromMetro: head.metro,
       toZip: options.toZip,
       weightOz,

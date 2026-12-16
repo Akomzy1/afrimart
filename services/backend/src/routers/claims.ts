@@ -1,3 +1,4 @@
+import { checkOrderRefund } from "../quality/fullOrderRefund.js";
 import { z } from "zod";
 import { TRPCError } from "@trpc/server";
 import { prisma } from "../db.js";
@@ -106,9 +107,8 @@ export const claimsRouter = router({
       if (decision.status === "rejected") throw new TRPCError({ code: "BAD_REQUEST", message: decision.reasonGiven });
 
       const claim = await prisma.$transaction(async (tx) => {
-        if (decision.status === "auto_approved") {
-          await tx.$queryRaw`SELECT id FROM "Order" WHERE id = ${shipment.orderId} FOR UPDATE`;
-        }
+        await tx.$queryRaw`SELECT id FROM "Order" WHERE id = ${shipment.orderId} FOR UPDATE`;
+        await checkOrderRefund(tx, shipment.orderId);
         const created = await tx.refundClaim.create({
           data: {
             buyerId: ctx.buyerId,
@@ -195,6 +195,8 @@ export const claimsRouter = router({
       });
 
       const claim = await prisma.$transaction(async (tx) => {
+        await tx.$queryRaw`SELECT id FROM "Order" WHERE id = ${shipment.orderId} FOR UPDATE`;
+        await checkOrderRefund(tx, shipment.orderId);
         const created = await tx.refundClaim.create({
           data: {
             buyerId: ctx.buyerId,

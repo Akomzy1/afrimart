@@ -68,6 +68,13 @@ function MerchantAppInner() {
   const [openId, setOpenId] = useState<string | null>(null);
   // Screens reached from Camera or Messages share the existing three-tab navigation.
   const [sub, setSub] = useState<"listed" | "support" | "availability" | "delivery" | null>(null);
+  useEffect(() => {
+    const reason = new URLSearchParams(window.location.search).get("payoutSetup");
+    if (reason === "return" || reason === "refresh") {
+      setTab("messages");
+      setSub("support");
+    }
+  }, []);
 
   // Which shop this is comes from the session the server holds, not from the page.
   const store = trpc.merchant.me.useQuery().data;

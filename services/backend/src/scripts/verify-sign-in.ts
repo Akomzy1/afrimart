@@ -24,6 +24,7 @@ import { FileEmailSender, MemoryEmailSender, setSenders, type SmsMessage, type S
 import { photoStore } from "../storage/store.js";
 import { photoLinkIsValid, signedPhotoUrl } from "../storage/access.js";
 import { registerPhotoRoute } from "../storage/route.js";
+import { setPayoutStripe } from "../payments/transfers.js";
 import { setPayoutDashboard } from "../payments/dashboard.js";
 import { REFUND_WINDOW_DAYS, SELLER_TRUSTED_AFTER_ORDERS } from "../config.js";
 import { handleTrackingEvent } from "../notifications/pipeline.js";
@@ -100,6 +101,29 @@ async function sweep() {
   await prisma.store.deleteMany({ where: { id: { startsWith: P } } });
   await prisma.buyer.deleteMany({ where: { OR: [{ id: { startsWith: P } }, { email: { endsWith: "@sgn.test" } }] } });
 }
+
+// Drive the SDK resource boundary without allowing this suite to move sandbox funds.
+const transferStripe = new Stripe("sk_test_fixture");
+let transferCapability = "active";
+mock.method(transferStripe.accounts, "retrieve", async (id: string) => ({
+  id, details_submitted: id !== "acct_setupfixture", capabilities: { transfers: id === "acct_setupfixture" ? "inactive" : transferCapability },
+}));
+const transfers = new Map<string, Stripe.Transfer>();
+let interruptResponse = false;
+mock.method(transferStripe.transfers, "list", async ({ transfer_group }: Stripe.TransferListParams) => ({
+  data: transfers.has(transfer_group!) ? [transfers.get(transfer_group!)] : [], has_more: false,
+}));
+const transferCreates = mock.method(transferStripe.transfers, "create", async (params: Stripe.TransferCreateParams, options: Stripe.RequestOptions) => {
+  if (!options.idempotencyKey || transfers.has(params.transfer_group!)) throw new Error("Unexpected duplicate transfer request");
+  const transfer = { ...params, id: "tr_" + params.transfer_group, livemode: false, reversed: false, amount_reversed: 0 } as Stripe.Transfer;
+  transfers.set(params.transfer_group!, transfer);
+  if (interruptResponse) {
+    interruptResponse = false;
+    throw new Error("Connection interrupted after Stripe accepted the transfer");
+  }
+  return transfer;
+});
+setPayoutStripe(transferStripe);
 
 await sweep();
 resetAllIpLimits();
@@ -549,8 +573,23 @@ try {
   check("finance can see its manual hold on an eligible payout alongside the remaining blocked total",
     eligible?.holdReason === hold.reason && eligible.availability.label === "Eligible for release" &&
     ready.heldCount === baseline.heldCount + 1 && ready.heldCents === baseline.heldCents + recentPayout.netCents);
+  transferCapability = "pending";
+  check("Finance waits for Stripe to activate transfers", (await release()).code === "PRECONDITION_FAILED" && !transfers.has(payout.id));
+  transferCapability = "active";
+  interruptResponse = true;
+  const interrupted = await release();
+  const pendingTransfer = await prisma.payout.findUniqueOrThrow({ where: { id: payout.id } });
+  check("an interrupted response leaves no paid flag, notice, or release audit",
+    interrupted.code === "SERVICE_UNAVAILABLE" && pendingTransfer.paidAt === null && pendingTransfer.stripeTransferId === null &&
+    await prisma.sellerMessage.count({ where: { payoutId: payout.id } }) === 0 &&
+    await prisma.auditLogEntry.count({ where: { subjectId: payout.id, action: "payout.release" } }) === 0);
+  const createsBeforeRetry = transferCreates.mock.callCount();
   const attempts = await Promise.all([release(), release()]);
   const paidAt = attempts.find((attempt) => attempt.code === "ok")?.value?.paidAt;
+  check("concurrent retries adopt the accepted transfer for the correct destination and amount",
+    transferCreates.mock.callCount() === createsBeforeRetry && transfers.get(payout.id)?.amount === 8501 &&
+    transfers.get(payout.id)?.destination === storeA.payoutAccountId &&
+    attempts.find(a => a.code === "ok")?.value?.stripeTransferId === transfers.get(payout.id)?.id);
   const afterRelease = await finance.admin.reconciliation();
   check("a paid payout is labelled paid and excluded from blocked funds",
     afterRelease.payouts.find((p) => p.id === payout.id)?.availability.label === "Paid" &&
@@ -614,6 +653,7 @@ try {
   const newPayout = (storeId: string, netCents: number) => prisma.payout.create({
     data: { storeId, orderId: payoutOrderId, grossCents: netCents, takeRateBps: 0, fulfilmentFeeCents: 0, netCents },
   });
+  await prisma.store.update({ where: { id: storeB.id }, data: { payoutAccountId: "acct_SGNB1" } });
   const pay = (p: { id: string }) => finance.admin.releasePayout({ payoutId: p.id });
   const unaffected = await pay(await newPayout(storeA.id, 500));
   check("another seller receives their full payout", unaffected.netCents === 500 && unaffected.adjustmentsCents === 0);
@@ -714,10 +754,12 @@ try {
   check("a signed provider refund refresh records the current charge total",
     (await sendRefundEvent("evt_new", 1500)).statusCode === 204);
   const difference = async () => (await finance.admin.reconciliation()).payouts.find((p) => p.id === otherBalance.id)?.refundDiscrepancy;
+  const createsBeforeRefundHold = transferCreates.mock.callCount();
   const mismatch = await difference();
   check("finance sees the $5 gap between a $15 Stripe refund and a $10 issued claim and both sellers stay held",
     mismatch?.differenceCents === 500 && mismatch.providerRefundedCents === 1500 && mismatch.issuedClaimCents === 1000 &&
     await refundDenied(sellerBalance) && await refundDenied(otherBalance));
+  check("refund holds issue zero Stripe transfer requests", transferCreates.mock.callCount() === createsBeforeRefundHold);
   check("duplicate and out-of-order refund deliveries preserve the current provider total",
     (await sendRefundEvent("evt_new", 1500)).statusCode === 204 && (await sendRefundEvent("evt_old", 1000)).statusCode === 204 &&
     (await difference())?.differenceCents === 500);
@@ -782,6 +824,7 @@ try {
   await webhook.close();
 
   console.log("\n=== See all payouts: a fresh link, made on request, never stored ===");
+  await prisma.store.update({ where: { id: storeB.id }, data: { payoutAccountId: null } });
   const asked2: string[] = [];
   let n = 0;
   setPayoutDashboard({ loginLink: async (accountId) => (asked2.push(accountId), { url: `https://dashboard.test/${accountId}/${++n}` }) });
@@ -794,6 +837,31 @@ try {
   check("no link is kept anywhere", !storeJson.includes("dashboard.test"));
   const noAccount = await outcome(callerFor({ identity: `store:${storeB.id}` }).merchant.payoutDashboardLink());
   check("a shop with no payout account is told so, and nothing is requested for it", noAccount.code === "BAD_REQUEST" && asked2.length === 2, noAccount.message);
+  const newSeller = callerFor({ identity: "store:" + storeB.id }).merchant;
+  const requestedEmail = "onboarding@example.test";
+  const createAccount = mock.method(transferStripe.v2.core.accounts, "create", async (params: Stripe.V2.Core.AccountCreateParams) => {
+    if (params.contact_email === "rejected@example.test") throw new Stripe.errors.StripeInvalidRequestError({
+      message: "Invalid contact email", param: "contact_email", statusCode: 400,
+    });
+    if (params.contact_email !== requestedEmail || params.metadata?.afrimart_store_id !== storeB.id) throw new Error("Wrong seller identity");
+    return { id: "acct_setupfixture" };
+  });
+  let issuedLinks = 0;
+  mock.method(transferStripe.v2.core.accountLinks, "create", async (params: Stripe.V2.Core.AccountLinkCreateParams) => {
+    if (params.account !== "acct_setupfixture" || params.use_case.type !== "account_onboarding") throw new Error("Wrong onboarding account");
+    return { url: "https://connect.test/onboarding/" + ++issuedLinks };
+  });
+  check("only a merchant can request seller onboarding",
+    (await outcome(anon().merchant.payoutSetupLink({ email: requestedEmail }))).code === "UNAUTHORIZED" &&
+    (await outcome(callerFor({ identity: "buyer:" + buyerOwner.id }).merchant.payoutSetupStatus())).code === "UNAUTHORIZED");
+  check("a new shop is offered setup before its first payout", (await newSeller.payoutSetupStatus()).step === "start");
+  check("a rejected email can be corrected", (await outcome(newSeller.payoutSetupLink({ email: "rejected@example.test" }))).code === "BAD_REQUEST" &&
+    (await newSeller.payoutSetupStatus()).step === "start");
+  const firstSetup = await newSeller.payoutSetupLink({ email: requestedEmail });
+  const resumeSetup = await newSeller.payoutSetupLink();
+  check("resuming onboarding uses the original recipient and a fresh link",
+    createAccount.mock.callCount() === 2 && firstSetup.url !== resumeSetup.url &&
+    (await newSeller.payoutSetupStatus()).step === "continue" && (await sellerA.merchant.payoutSetupStatus()).step === "ready");
   check("someone who is not signed in as a shop gets nowhere", (await outcome(anon().merchant.payoutDashboardLink())).code === "UNAUTHORIZED" && (await outcome(callerFor({ identity: `buyer:${buyerOwner.id}` }).merchant.payoutDashboardLink())).code === "UNAUTHORIZED");
 
   console.log("\n=== the number a shop signs in with: set by staff, audited, ends old sessions ===");

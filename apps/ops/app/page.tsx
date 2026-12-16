@@ -123,7 +123,7 @@ function Console({ onSignedOut }: { onSignedOut: () => void }) {
       {active === "claims" && <Claims canResolve={can("finance:write")} />}
       {active === "fulfilment" && <Fulfilment />}
       {active === "graph" && <KnowledgeGraph />}
-      {active === "finance" && <Reconciliation />}
+      {active === "finance" && <Reconciliation canRelease={can("finance:write")} />}
     </div>
   );
 }
@@ -743,7 +743,13 @@ function KnowledgeGraph() {
 
 /* ------------------------------------------------------------------ ADM-5 */
 
-function Reconciliation() {
+function Reconciliation({ canRelease }: { canRelease: boolean }) {
+  const utils = trpc.useUtils();
+  const release = trpc.admin.releasePayout.useMutation({
+    onSettled: async () => {
+      await Promise.all([utils.admin.reconciliation.invalidate(), utils.admin.auditLog.invalidate()]);
+    },
+  });
   const r = trpc.admin.reconciliation.useQuery(undefined, { refetchInterval: 60_000 });
 
   if (r.isLoading) return <p className="op-note">Loading…</p>;
@@ -855,6 +861,7 @@ function Reconciliation() {
               <th className="num">Net</th>
               <th>Status</th>
               <th>Release eligibility</th>
+              {canRelease && <th>Action</th>}
             </tr>
           </thead>
           <tbody>
@@ -862,9 +869,11 @@ function Reconciliation() {
               <tr key={p.id}>
                 <td>{p.storeName}</td>
                 <td className="num">{money(p.grossCents)}</td>
-                <td className="num">{money(p.netCents)}</td>
+                <td className="num">{money(p.netCents)}
+                  {p.refundOffsetCents > 0 && <div className="muted">Applied to refund {money(p.refundOffsetCents)}</div>}
+                </td>
                 <td>
-                  <span className="op-pill">{p.status}</span>
+                  <span className="op-pill">{p.status === "settled_by_refund" ? "Settled by refund" : p.transferPending ? "Transfer pending" : p.status}</span>
                 </td>
                 <td className="muted">
                   <div>{p.availability.label}</div>
@@ -877,6 +886,17 @@ function Reconciliation() {
                   {p.availability.eligibleAt && <div>Eligible {new Date(p.availability.eligibleAt).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "long" })}</div>}
                   {(p.heldUntil || p.holdReason) && <div>Finance hold{p.heldUntil && ` until ${new Date(p.heldUntil).toLocaleString()}`}{p.holdReason && ` · ${p.holdReason}`}</div>}
                 </td>
+                {canRelease && <td>
+                  {p.status !== "settled_by_refund" && p.status !== "released" && p.availability.label !== "Paid" && <button
+                    type="button" className="op-btn"
+                    disabled={release.isPending || (p.availability.blocked && !p.transferPending)}
+                    onClick={() => release.mutate({ payoutId: p.id })}
+                  >
+                    {release.isPending && release.variables?.payoutId === p.id ? "Checking..." : p.transferPending ? "Check transfer" : "Release payout"}
+                  </button>}
+                  {p.stripeTransferId && <span className="muted">{p.stripeTransferId}</span>}
+                  {release.isError && release.variables?.payoutId === p.id && <div role="alert">{release.error.message}</div>}
+                </td>}
               </tr>
             ))}
           </tbody>

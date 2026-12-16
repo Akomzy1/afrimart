@@ -83,7 +83,8 @@ export function unpaidPayoutParcels(db: Prisma.TransactionClient, lockPayoutId?:
            refunds."sellerHold" AS "refundReview",
            COALESCE(pay."providerRefundedCents", CASE WHEN pay.status = 'refunded' THEN pay."buyerChargeCents" END) AS "providerRefundedCents",
            refunds."issuedCents"::double precision AS "issuedClaimCents",
-           pay."refundSyncToken" IS NOT NULL AS "refundSyncPending"
+           (pay."refundSyncToken" IS NOT NULL OR
+             (pay."providerRefundedCents" IS NULL AND refunds."hasStripeReceipt")) AS "refundSyncPending"
     FROM "Payout" p JOIN "Shipment" s ON s."orderId" = p."orderId" AND s."storeId" = p."storeId"
     JOIN "Order" o ON o.id = s."orderId"
     LEFT JOIN LATERAL (
@@ -92,7 +93,9 @@ export function unpaidPayoutParcels(db: Prisma.TransactionClient, lockPayoutId?:
     ) pay ON true
     CROSS JOIN LATERAL (
       SELECT COALESCE(sum(c."amountCents") FILTER (WHERE c."refundedAt" IS NOT NULL), 0) AS "issuedCents",
+             COALESCE(bool_or(c."refundedAt" IS NOT NULL AND c."refundId" ~ '^re_[A-Za-z0-9]+$'), false) AS "hasStripeReceipt",
              COALESCE(bool_or(
+               c."refundedAt" IS NULL OR
                (scope.sellers IS NULL OR p."storeId" = ANY(scope.sellers))
                AND (c."recoveryTarget" IS NULL OR c."recoveryTarget" NOT IN ('seller', 'platform', 'carrier')
                     OR (c."recoveryTarget" = 'seller' AND c."recoveredCents" < c."amountCents"))

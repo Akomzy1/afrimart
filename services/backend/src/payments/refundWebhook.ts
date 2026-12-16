@@ -1,6 +1,8 @@
+import { settleSession } from "./checkout.js";
 import { randomUUID } from "node:crypto";
 import type { FastifyInstance } from "fastify";
 import Stripe from "stripe";
+import { confirmRefundEvent } from "../quality/claimService.js";
 import { prisma } from "../db.js";
 
 export async function stripeRefundWebhook(app: FastifyInstance, opts: { stripe?: Stripe; signingSecret?: string }) {
@@ -22,6 +24,10 @@ export async function stripeRefundWebhook(app: FastifyInstance, opts: { stripe?:
     }
     // Buyer payments belong to the platform. Connected-account refunds concern a different balance.
     if (event.account) return reply.code(204).send();
+    if (event.type === "checkout.session.completed" || event.type === "checkout.session.expired") {
+      await settleSession(event.data.object);
+      return reply.code(204).send();
+    }
     let chargeId: string;
     let intentId: string | null;
     if (event.type === "charge.refunded") {
@@ -62,6 +68,13 @@ export async function stripeRefundWebhook(app: FastifyInstance, opts: { stripe?:
       });
       if (!updated.count && await prisma.payment.count({ where: { id: payment.id, refundSyncToken: token } })) {
         return reply.code(503).send();
+      }
+      if (!event.livemode && (event.type === "refund.created" || event.type === "refund.updated")) {
+        const refund = event.data.object;
+        const claimId = refund.metadata?.afrimart_claim_id;
+        if (claimId && refund.metadata?.afrimart_order_id === payment.orderId) {
+          await confirmRefundEvent(stripe, refund.id, claimId, payment.orderId, payment);
+        }
       }
     } catch {
       req.log.warn({ eventId: event.id, paymentId: payment.id }, "Stripe refund refresh needs a retry");

@@ -574,6 +574,9 @@
 
 /* payouts in the AfriMart thread */
 .mr-thread .b-in.payout { display: block; }
+.mr-thread .payout form { display: grid; gap: 8px; }
+.mr-thread .payout .mr-bigbtn.ghost { color: var(--green); background: var(--card); margin-top: 6px; }
+.mr-thread .payout input { box-sizing: border-box; width: 100%; min-width: 0; min-height: 44px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--card); color: var(--ink); font: inherit; }
 .mr-thread .b-in.payout .k { font-size: 11px; font-weight: 700; letter-spacing: 0.16em; text-transform: uppercase; color: var(--gold-soft); }
 .mr-thread .b-in.payout .amt { font-size: 34px; font-weight: 700; line-height: 1.1; margin: 4px 0 2px; }
 .mr-thread .b-in.payout .d { font-size: 15px; line-height: 1.4; }

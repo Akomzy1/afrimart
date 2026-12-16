@@ -36,7 +36,8 @@ export function Claims({ canResolve }: { canResolve: boolean }) {
   const utils = trpc.useUtils();
   const claims = trpc.admin.refundClaims.useQuery();
   const resolve = trpc.admin.resolveRefundClaim.useMutation({
-    onSuccess: () => {
+    onSuccess: (_, decision) => {
+      setRecovered(values => { const next = { ...values }; delete next[decision.claimId]; return next; });
       utils.admin.refundClaims.invalidate();
       utils.admin.reconciliation.invalidate();
       utils.admin.auditLog.invalidate();
@@ -80,8 +81,8 @@ export function Claims({ canResolve }: { canResolve: boolean }) {
 
       <h2 style={{ marginTop: 22 }}>Approved refunds</h2>
       <p className="lede">
-        Assign responsibility and record the total recovered so far. An unpaid seller payout stays on hold until
-        the seller-funded amount has been recovered.
+        For a seller-funded full-order refund, the available payout for that seller and order goes toward recovery.
+        Record any additional amount collected in the total recovered.
       </p>
       {!recorded.length ? (
         <div className="op-empty">Nothing yet.</div>
@@ -176,6 +177,7 @@ function ClaimTable({
   setNote: React.Dispatch<React.SetStateAction<Record<string, string>>>;
   resolve: ReturnType<typeof trpc.admin.resolveRefundClaim.useMutation>;
 }) {
+  const [fullAmount, setFullAmount] = useState<Record<string, number | undefined>>({});
   return (
     <table className="op-table">
       <thead>
@@ -190,6 +192,8 @@ function ClaimTable({
       </thead>
       <tbody>
         {rows.map((c) => {
+          const full = c.fullOrderAmountCents != null && fullAmount[c.id] === c.fullOrderAmountCents;
+          const refundAmount = full ? c.fullOrderAmountCents! : c.amountCents;
           const chosen = target[c.id] ?? (c.recoveryTarget as Target | null) ?? "seller";
           return (
             <tr key={c.id}>
@@ -210,7 +214,22 @@ function ClaimTable({
               <td>
                 <ClaimPhotos claim={c} />
               </td>
-              <td className="num">{money(c.amountCents)}</td>
+              <td className="num">
+                {canResolve && c.fullOrderAmountCents !== null ? (
+                  <select className="op-select" aria-label="Refund amount" value={full ? "full" : "reported"}
+                    onChange={e => setFullAmount(prev => ({ ...prev, [c.id]: e.target.value === "full" ? c.fullOrderAmountCents! : undefined }))}>
+                    <option value="reported">Reported goods {money(c.amountCents)}</option>
+                    <option value="full">Full order (remaining charge) {money(c.fullOrderAmountCents)}</option>
+                  </select>
+                ) : <strong>{money(c.amountCents)}</strong>}
+                {full && <div className="muted">Includes shipping and tax</div>}
+                {c.fullOrder && <div className="muted">Full order. Reported goods {money(c.reportedAmountCents)}</div>}
+                {c.fullOrder && c.refundedAt && c.remainingRecoveryCents !== null && <>
+                  <div>From seller payout {money(c.payoutOffsetCents)}</div>
+                  {c.recoveredCents > c.payoutOffsetCents && <div>Recovered separately {money(c.recoveredCents - c.payoutOffsetCents)}</div>}
+                  <div>Still to recover {money(c.remainingRecoveryCents)}</div>
+                </>}
+              </td>
               <td>
                 {canResolve ? (
                   <>
@@ -254,12 +273,13 @@ function ClaimTable({
                             claimId: c.id,
                             decision: "approve",
                             recoveryTarget: chosen,
-                            recoveredCents: recovered[c.id] === undefined ? c.recoveredCents : Math.round(Number(recovered[c.id]) * 100),
+                            ...(full ? { fullOrder: true, expectedRefundCents: refundAmount } : {}),
+                            recoveredCents: recovered[c.id] === undefined ? (full || c.fullOrder ? undefined : c.recoveredCents) : Math.round(Number(recovered[c.id]) * 100),
                             note: note[c.id]?.trim() || undefined,
                           })
                         }
                       >
-                        {c.refundedAt ? "Record recovery" : "Approve and refund"}
+                        {c.refundedAt ? "Record recovery" : `Approve and refund ${money(refundAmount)}`}
                       </button>
                       {c.status === "manual_review" && !c.refundedAt && (
                         <button

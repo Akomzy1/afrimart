@@ -1,6 +1,6 @@
 "use client";
 
-import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
 import { trpc } from "@afrimart/api-client";
 import type { ProductGlyphKind } from "@afrimart/ui";
 
@@ -77,6 +77,8 @@ interface BasketItem {
 }
 
 interface CartContextValue {
+  items: { listingId: string; quantity: number }[];
+  finishCheckout: (purchased: { listingId: string; quantity: number }[]) => void;
   lines: CartLine[];
   parcels: Parcel[];
   count: number;
@@ -116,11 +118,25 @@ export function CartProvider({ children }: { children: ReactNode }) {
   );
 
   useEffect(() => {
-    if (seeded || !demo.data) return;
+    if (seeded) return;
+    const saved = sessionStorage.getItem("afrimart-basket");
+    if (saved) {
+      try {
+        const basket = JSON.parse(saved);
+        if (Array.isArray(basket) && basket.every(i => typeof i?.listingId === "string" && Number.isSafeInteger(i.qty) && i.qty > 0)) {
+          setItems(basket); setSeeded(true); return;
+        }
+      } catch { /* Use the initial basket if browser storage is incomplete. */ }
+    }
+    if (!demo.data) return;
     const qtyByName = new Map(DEMO_BASKET.map((d) => [d.name, d.qty]));
     setItems(demo.data.map((card) => ({ listingId: card.listingId, qty: qtyByName.get(card.name) ?? 1 })));
     setSeeded(true);
   }, [demo.data, seeded]);
+
+  useEffect(() => {
+    if (seeded) sessionStorage.setItem("afrimart-basket", JSON.stringify(items));
+  }, [seeded, items]);
 
   const quote = trpc.checkout.quote.useMutation();
   const { mutate: requestQuote } = quote;
@@ -131,11 +147,16 @@ export function CartProvider({ children }: { children: ReactNode }) {
   const basketKey = items.map((i) => `${i.listingId}:${i.qty}`).join(",");
   useEffect(() => {
     if (!items.length) return;
-    requestQuote({ items: items.map((i) => ({ listingId: i.listingId, quantity: i.qty })), destination: DESTINATION });
+    requestQuote({ items: items.map((i) => ({ listingId: i.listingId, quantity: i.qty })), destination: DESTINATION, estimateOnly: true });
   }, [basketKey, requestQuote]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  const finishCheckout = useCallback((purchased: { listingId: string; quantity: number }[]) => {
+    setItems(current => current.length === purchased.length &&
+      current.every((line, i) => purchased[i]?.listingId === line.listingId && purchased[i]?.quantity === line.qty) ? [] : current);
+  }, []);
+
   const value = useMemo<CartContextValue>(() => {
-    const data = quote.data;
+    const data = items.length ? quote.data : undefined;
 
     const parcels: Parcel[] = (data?.parcels ?? []).map((p, index) => ({
       key: `${p.storeId}|${p.temperatureClass}`,
@@ -167,6 +188,8 @@ export function CartProvider({ children }: { children: ReactNode }) {
     const quoteFailed = quote.isError;
 
     return {
+      finishCheckout,
+      items: items.map(i => ({ listingId: i.listingId, quantity: i.qty })),
       lines,
       parcels,
       count: lines.reduce((n, l) => n + l.qty, 0),
@@ -207,7 +230,7 @@ export function CartProvider({ children }: { children: ReactNode }) {
         setItems((prev) => prev.map((i) => (i.listingId === listingId ? { ...i, qty: Math.max(1, qty) } : i))),
       remove: (listingId) => setItems((prev) => prev.filter((i) => i.listingId !== listingId)),
     };
-  }, [quote.data, quote.isPending, quote.isError, demo.isError, demo.isLoading, utils]);
+  }, [finishCheckout, items, quote.data, quote.isPending, quote.isError, demo.isError, demo.isLoading, utils]);
 
   return <CartContext.Provider value={value}>{children}</CartContext.Provider>;
 }

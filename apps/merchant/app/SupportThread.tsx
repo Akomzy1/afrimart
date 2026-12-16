@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { trpc } from "@afrimart/api-client";
 import { CameraIcon, CheckIcon, ChevronLeftIcon } from "@afrimart/ui";
 import { DOCUMENT_PHOTO, PhotoCamera } from "./PhotoCamera";
@@ -75,6 +75,27 @@ export function SupportThread({ onBack }: { onBack: () => void }) {
     if (ids?.length) acknowledge({ ids });
   }, [messages, acknowledge]);
   const dashboard = trpc.merchant.payoutDashboardLink.useMutation();
+  const setup = trpc.merchant.payoutSetupStatus.useQuery(undefined, { retry: false, refetchOnMount: "always", refetchOnWindowFocus: true });
+  const onboarding = trpc.merchant.payoutSetupLink.useMutation({
+    onError: () => utils.merchant.payoutSetupStatus.invalidate(),
+    onSuccess: ({ url }) => {
+      if (url) window.location.assign(url);
+      else void utils.merchant.payoutSetupStatus.invalidate();
+    },
+  });
+  const refreshHandled = useRef(false);
+  const [payoutEmail, setPayoutEmail] = useState("");
+  const startSetup = onboarding.mutate;
+  useEffect(() => {
+    if (refreshHandled.current || !setup.isFetchedAfterMount || setup.isError) return;
+    const page = new URL(window.location.href);
+    const reason = page.searchParams.get("payoutSetup");
+    if (!reason) return;
+    refreshHandled.current = true;
+    page.searchParams.delete("payoutSetup");
+    window.history.replaceState(window.history.state, "", page);
+    if (reason === "refresh" && setup.data?.step === "continue") startSetup();
+  }, [setup.isFetchedAfterMount, setup.isError, setup.data?.step, startSetup]);
 
   /**
    * "See all payouts" opens the seller's Stripe Express dashboard. The link is
@@ -189,6 +210,32 @@ export function SupportThread({ onBack }: { onBack: () => void }) {
 
       <div className="mr-scroll">
         <div className="mr-thread">
+          <div className="b-in support payout">
+            <div className="k">Payout setup</div>
+            {setup.isLoading && <p role="status">Checking payout setup…</p>}
+            {setup.isError && <button type="button" className="mr-bigbtn ghost" onClick={() => setup.refetch()}>Check payout setup again</button>}
+            {!setup.isError && setup.data && <>
+              <p>{{
+                start: "Set up Stripe to receive payments for your orders.",
+                continue: "Stripe needs a few more details from you.",
+                review: "Stripe is reviewing your details.",
+                restricted: "Contact AfriMart support about your payout account.",
+                ready: "Your shop is ready to receive transfers from AfriMart.",
+              }[setup.data.step]}</p>
+              {setup.data.step === "start" && <form onSubmit={e => { e.preventDefault(); startSetup({ email: payoutEmail.trim() }); }}>
+                <label htmlFor="payout-email">Email for Stripe</label>
+                <input id="payout-email" type="email" autoComplete="email" required maxLength={254}
+                  value={payoutEmail} onChange={e => setPayoutEmail(e.target.value)} />
+                <button type="submit" className="mr-bigbtn ghost" disabled={onboarding.isPending}>
+                  {onboarding.isPending ? "Opening Stripe…" : "Set up payouts"}
+                </button>
+              </form>}
+              {setup.data.step === "continue" && <button type="button" className="mr-bigbtn ghost"
+                disabled={onboarding.isPending} onClick={() => startSetup()}>{onboarding.isPending ? "Opening Stripe…" : "Continue setup"}</button>}
+              {setup.data.step === "review" && <button type="button" className="mr-bigbtn ghost" onClick={() => setup.refetch()}>Check status</button>}
+            </>}
+            {onboarding.isError && <p role="alert">{onboarding.error.message}</p>}
+          </div>
           {/* Which words, and which options, depend on the shop's standing; show neither until it has loaded. */}
           {s && (
             <div className="b-in support">
@@ -217,7 +264,7 @@ export function SupportThread({ onBack }: { onBack: () => void }) {
           {history.length > 0 && (
             <button type="button" className="mr-bigbtn ghost" onClick={() => setHistory(history.slice(0, -1))}>Newer messages</button>
           )}
-          {messages?.some((m) => m.kind === "payout") && (
+          {(setup.data?.step === "ready" || messages?.some((m) => m.kind === "payout")) && (
             <div className="mr-qrs">
               {dashboard.isError && <div className="mr-sheet-err">{dashboard.error.message}</div>}
               <button type="button" className="mr-bigbtn ghost" onClick={seeAllPayouts} disabled={dashboard.isPending}>

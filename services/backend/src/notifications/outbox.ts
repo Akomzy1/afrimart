@@ -55,10 +55,10 @@ export interface DrainResult {
  * Sends everything pending. Called after a transaction commits, and safe to
  * call repeatedly — a failed send stays pending and is retried next time.
  */
-export async function drain(limit = 100): Promise<DrainResult> {
+export async function drain(limit = 100, dedupeKey?: string): Promise<DrainResult> {
   const senders = getSenders();
   const pending = await prisma.notification.findMany({
-    where: { status: "pending", OR: [{ nextAttemptAt: null }, { nextAttemptAt: { lte: new Date() } }] },
+    where: { status: "pending", dedupeKey, OR: [{ nextAttemptAt: null }, { nextAttemptAt: { lte: new Date() } }] },
     orderBy: { createdAt: "asc" },
     take: limit,
   });
@@ -73,6 +73,14 @@ export async function drain(limit = 100): Promise<DrainResult> {
         result.byTemplate[n.template] = (result.byTemplate[n.template] ?? 0) + 1;
       }
       continue;
+    }
+    // Finance, the webhook and the outbox worker can drain the same receipt.
+    if (n.template === "refund-issued") {
+      const lease = await prisma.notification.updateMany({
+        where: { id: n.id, status: "pending", nextAttemptAt: n.nextAttemptAt },
+        data: { nextAttemptAt: new Date(Date.now() + 5 * 60_000) },
+      });
+      if (!lease.count) continue;
     }
     try {
       if (n.channel === "email") {
@@ -97,14 +105,14 @@ export async function drain(limit = 100): Promise<DrainResult> {
 
       await prisma.notification.update({
         where: { id: n.id },
-        data: { status: "sent", sentAt: new Date(), attempts: { increment: 1 } },
+        data: { status: "sent", nextAttemptAt: null, sentAt: new Date(), attempts: { increment: 1 } },
       });
       result.sent++;
       result.byTemplate[n.template] = (result.byTemplate[n.template] ?? 0) + 1;
     } catch (e) {
       await prisma.notification.update({
         where: { id: n.id },
-        data: { attempts: { increment: 1 }, lastError: String((e as Error).message).slice(0, 500) },
+        data: { attempts: { increment: 1 }, nextAttemptAt: null, lastError: String((e as Error).message).slice(0, 500) },
       });
       result.failed++;
     }

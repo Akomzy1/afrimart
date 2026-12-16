@@ -13,6 +13,7 @@ import { assertCanKeepDocuments, photoStore } from "../storage/store.js";
 import { signedPhotoUrl } from "../storage/access.js";
 import { ensureLicenceExpiryNotice, licenceCounts, licenceState } from "../quality/licence.js";
 import { DashboardUnavailable, payoutDashboard } from "../payments/dashboard.js";
+import { payoutSetupLink, payoutSetupStatus } from "../payments/connect.js";
 import { CONTROLLED_CATEGORY_LABEL, isHomeTier, permitStatement } from "../quality/listingStandards.js";
 
 import { deliveryInput, matchDelivery, receiveDelivery, releaseReservations } from "../catalogue/delivery.js";
@@ -667,10 +668,13 @@ export const merchantRouter = router({
    * store's own connected account and returned; it is never stored, since a
    * login link is single-use and expires within minutes.
    */
+  payoutSetupStatus: merchantProcedure.query(({ ctx }) => payoutSetupStatus(ctx.storeId)),
+  payoutSetupLink: merchantProcedure.input(z.object({ email: z.string().trim().email().max(254).optional() }).optional())
+    .mutation(({ ctx, input }) => payoutSetupLink(ctx.storeId, input?.email)),
   payoutDashboardLink: merchantProcedure.mutation(async ({ ctx }) => {
     const store = await prisma.store.findUniqueOrThrow({ where: { id: ctx.storeId }, select: { payoutAccountId: true } });
     if (!store.payoutAccountId) {
-      throw new TRPCError({ code: "BAD_REQUEST", message: "Your payout account isn't set up yet. We'll message you here when it is." });
+      throw new TRPCError({ code: "BAD_REQUEST", message: "Choose Set up payouts in your AfriMart thread first." });
     }
     try {
       return await payoutDashboard.loginLink(store.payoutAccountId);

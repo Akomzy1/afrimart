@@ -79,7 +79,7 @@ export default function CartPage() {
           <div className="shipline">
             <div className="top">
               <div className="a">
-                Shipping
+                Estimated shipping
                 <span>
                   {parcels.length} {parcels.length === 1 ? "parcel" : "parcels"}
                   {coldParcelCount ? ` · ${coldParcelCount} cold` : ""}

@@ -26,6 +26,7 @@ export interface Dimensions {
 }
 
 export interface ParcelSpec {
+  storeId?: string;
   /** Origin hub metro, e.g. "Houston". FUL-3 — ambient ships nationwide from hubs. */
   fromMetro: string;
   toZip: string;

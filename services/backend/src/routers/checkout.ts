@@ -1,16 +1,17 @@
+import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
 import { Prisma } from "@prisma/client";
 import { TRPCError } from "@trpc/server";
 import { prisma } from "../db.js";
 import { buyerProcedure, publicProcedure, router } from "../trpc.js";
 import { LocalCarrierGateway } from "../shipping/carrier.js";
+import { checkoutCarrier, EasyPostRates } from "../shipping/easypost.js";
 import { route } from "../routing/engine.js";
 import { priceOrder } from "../routing/pricing.js";
 import { splitPayment } from "../payments/split.js";
-import { queueMerchantAlerts, queueOrderConfirmation } from "../notifications/pipeline.js";
-import { drain } from "../notifications/outbox.js";
+import { checkoutResult, checkoutProvider, type CheckoutSnapshot } from "../payments/checkout.js";
 import { visibleListings } from "../quality/categoryAccess.js";
-import type { BasketLine, CandidateListing } from "../routing/types.js";
+import type { BasketLine, CandidateListing, RoutingPlan } from "../routing/types.js";
 
 /**
  * PRD 6.5 / 6.7 / 6.8 — the checkout surface over the routing engine.
@@ -21,7 +22,15 @@ import type { BasketLine, CandidateListing } from "../routing/types.js";
  * the quote a buyer approves is the plan that gets shipped.
  */
 
-const carrier = new LocalCarrierGateway();
+function deliveryQuote(plan: RoutingPlan, carrier: LocalCarrierGateway) {
+  const source = carrier instanceof EasyPostRates ? "easypost" as const : "estimate" as const;
+  const parcels = plan.parcels.map(p => ({
+    storeId: p.storeId, temperatureClass: p.temperatureClass, carrier: p.carrier,
+    service: p.service, cents: p.carrierCostCents, transitDays: p.transitDays,
+  })).sort((a, b) => a.storeId.localeCompare(b.storeId) || a.temperatureClass.localeCompare(b.temperatureClass));
+  const key = createHash("sha256").update(JSON.stringify({ source, parcels })).digest("hex");
+  return { source, parcels, key };
+}
 
 const basketInput = z.object({
   items: z.array(z.object({ listingId: z.string(), quantity: z.number().int().positive() })).min(1),
@@ -105,15 +114,17 @@ export const checkoutRouter = router({
   /** FUL-4 — validate before quoting, so a bad address fails early and cheaply. */
   validateAddress: publicProcedure
     .input(z.object({ street: z.string(), city: z.string(), state: z.string(), zip: z.string() }))
-    .mutation(({ input }) => carrier.validateAddress(input)),
+    .mutation(({ input }) => new LocalCarrierGateway().validateAddress(input)),
 
   /**
    * CART-2/3/5/6/8 — route the basket and return what the buyer should see:
    * one shipping figure, a parcel count, and a date per parcel.
    */
-  quote: publicProcedure.input(basketInput).mutation(async ({ input }: { input: BasketInput }) => {
+  quote: publicProcedure.input(basketInput.extend({ estimateOnly: z.boolean().optional() })).mutation(async ({ input }) => {
     const { lines, pool } = await resolveBasket(input);
+    const carrier = checkoutCarrier(input.destination, input.estimateOnly);
     const plan = await route(lines, pool, carrier, { toZip: input.destination.zip });
+    const delivery = deliveryQuote(plan, carrier);
     const pricing = priceOrder(plan, input.destination.state);
 
     // The cart screen renders items grouped under their parcel, so the quote
@@ -137,6 +148,8 @@ export const checkoutRouter = router({
       ...pricing.parcels[index],
       storeId: p.storeId,
       transitDays: p.transitDays,
+      carrier: p.carrier,
+      service: p.service,
       lines: p.lines.map((l) => {
         const product = byId.get(l.canonicalProductId);
         return {
@@ -157,6 +170,8 @@ export const checkoutRouter = router({
 
     return {
       pricing,
+      shippingQuoteKey: delivery.key,
+      shippingSource: delivery.source,
       parcels,
       singleStore: plan.singleStore,
       storeCount: plan.storeCount,
@@ -167,19 +182,48 @@ export const checkoutRouter = router({
     };
   }),
 
-  /**
-   * Persists the routed plan: one Order, one Shipment per parcel (CART-3), one
-   * Payment for the whole charge (CART-5 — a single collection), and one Payout
-   * row per fulfilling store (PAY-2).
-   */
+  resume: buyerProcedure.input(z.object({ requestId: z.string().uuid() })).mutation(async ({ input, ctx }) => {
+    const attempt = await prisma.checkoutAttempt.findUnique({
+      where: { buyerId_requestId: { buyerId: ctx.buyerId, requestId: input.requestId } },
+    });
+    if (!attempt) throw new TRPCError({ code: "NOT_FOUND", message: "Checkout could not be found." });
+    const result = await checkoutResult(attempt);
+    const receipt = result.orderId ? await prisma.order.findUniqueOrThrow({
+      where: { id: result.orderId, buyerId: ctx.buyerId },
+      select: { totalCents: true, shipments: { select: { id: true, estimatedDelivery: true, store: { select: { name: true } } } } },
+    }) : null;
+    return { ...result, receipt };
+  }),
+
   place: buyerProcedure
-    .input(basketInput)
+    .input(basketInput.extend({ requestId: z.string().uuid(), expectedTotalCents: z.number().int().positive(),
+      shippingQuoteKey: z.string().length(64).optional() }))
     .mutation(async ({ input, ctx }) => {
       const buyerId = ctx.buyerId;
+      const { requestId } = input;
+      const fingerprint = createHash("sha256").update(JSON.stringify(input)).digest("hex");
+      const findAttempt = (db: Prisma.TransactionClient) => db.checkoutAttempt.findUnique({
+        where: { buyerId_requestId: { buyerId, requestId } },
+      });
+      function checkFingerprint(attempt: { fingerprint: string }) {
+        if (attempt.fingerprint !== fingerprint) throw new TRPCError({ code: "CONFLICT", message: "Your basket changed. Start a new checkout." });
+      }
+      const existing = await findAttempt(prisma);
+      if (existing) {
+        checkFingerprint(existing);
+        return checkoutResult(existing);
+      }
       const { lines, pool } = await resolveBasket(input);
+      const carrier = checkoutCarrier(input.destination);
       const plan = await route(lines, pool, carrier, { toZip: input.destination.zip });
 
       if (plan.unfulfillable.length || plan.blockedByVerification.length) {
+        // A concurrent submission may have just reserved the last unit for this buyer.
+        const reserved = await findAttempt(prisma);
+        if (reserved) {
+          checkFingerprint(reserved);
+          return checkoutResult(reserved);
+        }
         throw new TRPCError({
           code: "BAD_REQUEST",
           message: "Some items are no longer available from any store.",
@@ -187,6 +231,13 @@ export const checkoutRouter = router({
       }
 
       const pricing = priceOrder(plan, input.destination.state);
+      const delivery = deliveryQuote(plan, carrier);
+      if ((input.shippingQuoteKey || delivery.source === "easypost") && input.shippingQuoteKey !== delivery.key) {
+        throw new TRPCError({ code: "CONFLICT", message: "Your delivery quote changed. Review the carrier, service and price before paying." });
+      }
+      if (pricing.totalCents !== input.expectedTotalCents) {
+        throw new TRPCError({ code: "CONFLICT", message: "Your total changed. Review the updated quote and try again." });
+      }
       const split = splitPayment(plan, pricing.totalCents, pricing.taxCents, pricing.shippingCents + pricing.coldPackCents);
 
       // Snapshot data for the parcel contents: a placed order must keep the
@@ -198,6 +249,12 @@ export const checkoutRouter = router({
       const snapshotById = new Map(snapshots.map((s) => [s.id, s]));
 
       const result = await prisma.$transaction(async (tx) => {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${buyerId + requestId}, 0))`;
+        const previous = await findAttempt(tx);
+        if (previous) {
+          checkFingerprint(previous);
+          return { attempt: previous, url: null };
+        }
         // A seller can change availability after routing. Serialize that change
         // with the final order write so an active pause also covers stale carts.
         const ids = [...new Set(plan.assignment.map(a => a.listing.listingId))];
@@ -215,79 +272,33 @@ export const checkoutRouter = router({
           if (balance < line.quantity) throw new TRPCError({ code: "CONFLICT", message: "There are fewer units available. Refresh your basket." });
           await tx.listing.update({ where: { id: listingId }, data: { unitsAvailable: { decrement: line.quantity } } });
         }
-        const order = await tx.order.create({
-          data: {
-            buyerId,
-            totalCents: pricing.totalCents,
-            shippingCents: pricing.shippingCents,
-            taxCents: pricing.taxCents,
-          },
-        });
-
-        // One create per parcel rather than createMany, because each shipment
-        // carries its own items and createMany cannot write the nested rows.
-        for (const p of plan.parcels) {
-          await tx.shipment.create({
-            data: {
-              orderId: order.id,
-              storeId: p.storeId,
-              temperatureClass: p.temperatureClass,
-              carrier: p.carrier,
-              estimatedDelivery: p.estimatedDelivery,
-              items: {
-                create: p.lines.map((l) => {
-                  const snap = snapshotById.get(l.canonicalProductId);
-                  return {
-                    listingId: l.listing.listingId,
-                    canonicalProductId: l.canonicalProductId,
-                    nameSnapshot: snap?.canonicalName ?? "",
-                    packSizeSnapshot: snap?.packSize ?? "",
-                    categorySnapshot: snap?.category ?? "",
-                    quantity: l.quantity,
-                    reservedUnits: balances.get(l.listing.listingId) == null ? 0 : l.quantity,
-                    unitPriceCents: l.listing.priceCents,
-                    lineTotalCents: l.lineTotalCents,
-                  };
-                }),
-              },
-            },
-          });
-        }
-
-        // PAY-1 — a real Stripe PaymentIntent replaces this placeholder id once
-        // Connect credentials exist; the amount and split are already correct.
-        await tx.payment.create({
-          data: {
-            orderId: order.id,
-            buyerChargeCents: pricing.totalCents,
-            stripePaymentIntentId: `pi_pending_${order.id}`,
-          },
-        });
-
-        await tx.payout.createMany({
-          data: split.stores.map((s) => ({
-            storeId: s.storeId,
-            orderId: order.id,
-            grossCents: s.grossCents,
-            takeRateBps: s.takeRateBps,
-            fulfilmentFeeCents: s.fulfilmentFeeCents,
-            netCents: s.netCents,
+        const snapshot: CheckoutSnapshot = {
+          delivery: { source: delivery.source, destination: input.destination, parcels: delivery.parcels },
+          shippingCents: pricing.shippingCents, taxCents: pricing.taxCents,
+          parcels: plan.parcels.map(p => ({
+            storeId: p.storeId, temperatureClass: p.temperatureClass, carrier: p.carrier,
+            estimatedDelivery: p.estimatedDelivery.toISOString(),
+            items: p.lines.map(l => {
+              const snap = snapshotById.get(l.canonicalProductId)!;
+              return {
+                listingId: l.listing.listingId, canonicalProductId: l.canonicalProductId,
+                nameSnapshot: snap.canonicalName, packSizeSnapshot: snap.packSize, categorySnapshot: snap.category,
+                quantity: l.quantity, reservedUnits: balances.get(l.listing.listingId) == null ? 0 : l.quantity,
+                unitPriceCents: l.listing.priceCents, lineTotalCents: l.lineTotalCents,
+              };
+            }),
           })),
+          payouts: split.stores.map(({ storeId, grossCents, takeRateBps, fulfilmentFeeCents, netCents }) =>
+            ({ storeId, grossCents, takeRateBps, fulfilmentFeeCents, netCents })),
+        };
+        // Only return a payment link after its reservation has committed.
+        const id = randomUUID();
+        const session = await checkoutProvider.openSession(id, requestId, pricing.totalCents);
+        const attempt = await tx.checkoutAttempt.create({
+          data: { id, buyerId, requestId, fingerprint, sessionId: session.id, totalCents: pricing.totalCents, snapshot },
         });
-
-        // NTF-2/NTF-4 — queued inside this transaction, sent after it
-        // commits. If anything below rolls the order back, nobody is told
-        // about an order that does not exist.
-        await queueOrderConfirmation(tx, order.id);
-        await queueMerchantAlerts(tx, order.id);
-
-        return { orderId: order.id, pricing, parcelCount: plan.parcels.length };
-      });
-
-      // Only now, after the order has actually committed. A failure here
-      // leaves the notifications pending rather than losing them: the next
-      // drain sends them.
-      await drain();
-      return result;
+        return { attempt, url: session.url };
+      }, { timeout: 27000 });
+      return result.url ? { status: "open", orderId: null, url: result.url } : checkoutResult(result.attempt);
     }),
 });

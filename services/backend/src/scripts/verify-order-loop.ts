@@ -8,6 +8,7 @@
  * in the Authorization header. `identity` ("buyer:<id>" or "store:<id>") says
  * whose session to issue for the call; the server never sees it as a name.
  */
+import { fixtureCheckout } from "./fixtureCheckout.js";
 import { prisma } from "../db.js";
 import { bearerFor } from "./callers.js";
 
@@ -49,8 +50,8 @@ console.log(`\nQUOTE: ${quote.storeCount} stores, ${quote.pricing.parcelCount} p
   `items ${money(quote.pricing.itemsSubtotalCents)}, shipping ${money(quote.pricing.shippingCents)}, total ${money(quote.pricing.totalCents)}`);
 for (const p of quote.parcels) console.log(`   ${p.storeName} (${p.metro}) — ${p.lines.length} lines`);
 
-const placed = await mutate("checkout.place", { items, destination }, "buyer:demo-buyer");
-console.log(`\nPLACED: order ${placed.orderId}, ${placed.parcelCount} parcels, total ${money(placed.pricing.totalCents)}`);
+const placed = await fixtureCheckout("demo-buyer", { items, destination });
+console.log(`\nPLACED: order ${placed.orderId}, ${quote.pricing.parcelCount} parcels, total ${money(quote.pricing.totalCents)}`);
 
 // Every seller that should now see work.
 const stores = await prisma.store.findMany({ where: { onboardingStatus: "live" }, select: { id: true, name: true } });

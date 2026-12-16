@@ -8,6 +8,8 @@
  * entries are append-only by design and stay.
  *   npm run verify:claims --workspace=@afrimart/backend
  */
+import { settleSession } from "../payments/checkout.js";
+import { fixtureCheckout } from "./fixtureCheckout.js";
 import { TRPCError } from "@trpc/server";
 import { randomUUID } from "node:crypto";
 import { matchDelivery } from "../catalogue/delivery.js";
@@ -19,6 +21,9 @@ import { callerFor } from "./callers.js";
 import { parsePhotoPath } from "../storage/access.js";
 import type { ResolvedSession } from "../auth/session.js";
 
+import { LocalRefundIssuer, setRefundIssuer } from "../payments/refunds.js";
+
+setRefundIssuer(new LocalRefundIssuer());
 const P = "qc3v-";
 const run = Date.now().toString(36);
 const id = (s: string) => `${P}${run}-${s}`;
@@ -75,6 +80,7 @@ async function storedBytes(url: string): Promise<Buffer> {
 async function sweep() {
   const b = { buyerId: { startsWith: P } };
   await prisma.userSession.deleteMany({ where: { OR: [{ buyerId: { startsWith: P } }, { storeId: { startsWith: P } }] } });
+  await prisma.checkoutAttempt.deleteMany({ where: b });
   await prisma.refundClaim.deleteMany({ where: b });
   const orders = await prisma.order.findMany({ where: b, select: { id: true } });
   const orderIds = { in: orders.map(o => o.id) };
@@ -150,7 +156,7 @@ try {
   const during = (await store.merchant.listings()).find(l => l.id === listing.id);
   check("a price edit preserves the confirmed pause and the seller can still edit it", during?.pausedUntil?.toISOString() === future && !during.inStock && !during.hidden);
   check("a paused listing is absent from buyer detail and routing", (await outcome(a.catalogue.detail(listingRef))).code === "NOT_FOUND" && (await a.checkout.quote(basket)).unfulfillable.length === 1);
-  check("a stale basket cannot buy a paused listing", (await outcome(a.checkout.place(basket))).code === "BAD_REQUEST");
+  check("a stale basket cannot buy a paused listing", (await outcome(a.checkout.place({ ...basket, requestId: randomUUID(), expectedTotalCents: 1 }))).code === "BAD_REQUEST");
   await store.merchant.updateListing({ ...listingRef, priceCents: listing.priceCents, inStock: false });
   check("a manual out-of-stock decision supersedes the timer", (await prisma.listing.findUniqueOrThrow({ where: { id: listing.id } })).pausedUntil === null &&
     (await a.checkout.quote(basket)).unfulfillable.length === 1 && (await outcome(store.merchant.pauseListing(pause))).code === "CONFLICT");
@@ -195,7 +201,25 @@ try {
   await store.merchant.receiveDelivery(addition);
   const fullBasket = { ...basket, items: [{ ...listingRef, quantity: 5 }] };
   check("checkout respects the recorded balance", (await a.checkout.quote({ ...basket, items: [{ ...listingRef, quantity: 6 }] })).unfulfillable.length === 1);
-  const orders = await Promise.all([outcome(a.checkout.place(fullBasket)), outcome(a.checkout.place(fullBasket))]);
+  const requestId = randomUUID();
+  const expectedTotalCents = (await a.checkout.quote(fullBasket)).pricing.totalCents;
+  const submission = { ...fullBasket, requestId, expectedTotalCents };
+  await a.checkout.place(submission);
+  const pending = await prisma.checkoutAttempt.findUniqueOrThrow({ where: { buyerId_requestId: { buyerId: buyerA, requestId } } });
+  check("unpaid checkout reserves the available units without sending work to the seller",
+    await balance() === 0 && !await prisma.order.count({ where: { id: pending.id } }));
+  check("a replay with a different total is refused",
+    (await outcome(a.checkout.place({ ...submission, expectedTotalCents: expectedTotalCents + 1 }))).code === "CONFLICT");
+  check("another buyer cannot resume this checkout", (await outcome(as(null, "buyer:" + buyerB).checkout.resume({ requestId }))).code === "NOT_FOUND");
+  const expired = {
+    id: pending.sessionId, metadata: { afrimart_checkout_id: pending.id }, client_reference_id: pending.id,
+    livemode: false, status: "expired", payment_status: "unpaid", payment_intent: null,
+    mode: "payment", currency: "usd", amount_total: expectedTotalCents,
+  } as const;
+  await Promise.all([settleSession(expired), settleSession(expired)]);
+  check("duplicate Stripe expiration restores the reservation once", await balance() === 5);
+  check("expired checkout cannot be paid by a replay", (await a.checkout.place(submission)).status === "expired");
+  const orders = await Promise.all([outcome(fixtureCheckout(buyerA, fullBasket)), outcome(fixtureCheckout(buyerA, fullBasket))]);
   const placed = orders.find(o => o.value)?.value;
   check("concurrent orders cannot sell the same units twice", orders.filter(o => o.code === "ok").length === 1 && await balance() === 0);
   if (placed) {
@@ -204,14 +228,14 @@ try {
     await ops.admin.interveneShipment({ shipmentId: parcel.id, action: "cancel_order" });
     check("cancelling an unshipped order releases its units once", await balance() === 5);
   }
-  const nextOrder = await a.checkout.place(fullBasket);
+  const nextOrder = await fixtureCheckout(buyerA, fullBasket);
   const nextParcel = await prisma.shipment.findFirstOrThrow({ where: { orderId: nextOrder.orderId } });
   const decline = { shipmentId: nextParcel.id, reason: "Cannot fulfil" };
   await Promise.all([store.merchant.decline(decline), store.merchant.decline(decline)]);
   await ops.admin.interveneShipment({ shipmentId: nextParcel.id, action: "cancel_order" });
   check("a repeated decline followed by cancellation credits a reservation once", await balance() === 5);
 
-  const shippedOrder = await a.checkout.place(fullBasket);
+  const shippedOrder = await fixtureCheckout(buyerA, fullBasket);
   const shippedParcel = await prisma.shipment.findFirstOrThrow({ where: { orderId: shippedOrder.orderId } });
   await ops.admin.interveneShipment({ shipmentId: shippedParcel.id, action: "mark_shipped" });
   await ops.admin.interveneShipment({ shipmentId: shippedParcel.id, action: "cancel_order" });
@@ -497,6 +521,56 @@ try {
   check("its inbox does not list it", !(await otherStore.merchant.inbox()).some((j) => j.shipmentId === aPacking.shipmentId));
   check("a buyer's session is not a seller's", (await outcome(a.merchant.packingPhoto({ shipmentId: aPacking.shipmentId, image: withLocation }))).code === "UNAUTHORIZED");
   check("and a seller's session is not a buyer's", (await outcome(store.claims.submitParcelReport({ shipmentId: aLate.shipmentId }))).code === "UNAUTHORIZED");
+
+  const full = await makeOrder("full-order", buyerA, {
+    status: "delivered", items: [{ name: "Egusi", qty: 1, unitCents: 4100 }],
+  });
+  await prisma.payment.create({ data: { orderId: full.orderId, buyerChargeCents: 5000,
+    stripePaymentIntentId: id("full-intent"), status: "succeeded" } });
+  const payoutFixture = { orderId: full.orderId, storeId, grossCents: 100, netCents: 100, takeRateBps: 0, fulfilmentFeeCents: 0 };
+  const available = await prisma.payout.create({ data: payoutFixture });
+  const protectedPayouts = await Promise.all([
+    prisma.payout.create({ data: { ...payoutFixture, paidAt: new Date(), status: "released" } }),
+    prisma.payout.create({ data: { ...payoutFixture, transferRequestKey: randomUUID(), transferDestination: "acct_fixture" } }),
+    prisma.payout.create({ data: { ...payoutFixture, storeId: otherStoreId } }),
+  ]);
+  const report = await a.claims.submitParcelReport({ shipmentId: full.shipmentId });
+  const approveFull = { claimId: report.claimId, decision: "approve", recoveryTarget: "seller",
+    fullOrder: true, expectedRefundCents: 5000, recoveredCents: 0 } as const;
+  const results = await Promise.all([finance.admin.resolveRefundClaim(approveFull), finance.admin.resolveRefundClaim(approveFull)]);
+  check("concurrent full-order approvals return the same receipt", results[0].refundId !== null && results[0].refundId === results[1].refundId);
+  const retry = await finance.admin.resolveRefundClaim(approveFull);
+  check("repeat approval keeps the original report and the single payout deduction",
+    retry.reportedAmountCents === 4100 && retry.amountCents === 5000 && retry.recoveredCents === 100 &&
+    await prisma.refundPayoutOffset.count({ where: { claimId: report.claimId, payoutId: available.id } }) === 1);
+  check("paid, pending-transfer and other sellers' payouts retain their balances",
+    await prisma.payout.count({ where: { id: { in: protectedPayouts.map(p => p.id) }, netCents: 100 } }) === protectedPayouts.length);
+  const remaining = (await finance.admin.refundClaims()).find(c => c.id === report.claimId);
+  check("Finance distinguishes payout deductions and the outstanding recovery", remaining?.payoutOffsetCents === 100 && remaining.remainingRecoveryCents === 4900);
+
+  const paidOrder = await makeOrder("refund-after-payout", buyerA, {
+    status: "delivered", items: [{ name: "Egusi", qty: 1, unitCents: 4100 }],
+  });
+  await prisma.payment.create({ data: { orderId: paidOrder.orderId, buyerChargeCents: 5000,
+    stripePaymentIntentId: id("paid-order-intent"), status: "succeeded" } });
+  const released = await prisma.payout.create({ data: { orderId: paidOrder.orderId, storeId,
+    grossCents: 4100, netCents: 3368, takeRateBps: 1300, fulfilmentFeeCents: 199,
+    status: "released", paidAt: new Date(), stripeTransferId: id("issued-transfer") } });
+  const paidReport = await a.claims.submitParcelReport({ shipmentId: paidOrder.shipmentId });
+  const decision = { claimId: paidReport.claimId, decision: "approve", fullOrder: true,
+    expectedRefundCents: 5000, recoveryTarget: "seller" } as const;
+  const issuedRefund = await finance.admin.resolveRefundClaim(decision);
+  const repeated = await finance.admin.resolveRefundClaim(decision);
+  const openRecovery = (await finance.admin.refundClaims()).find(c => c.id === paidReport.claimId);
+  const payoutAfter = await prisma.payout.findUniqueOrThrow({ where: { id: released.id } });
+  check("a full refund after payout has one receipt across repeat approvals",
+    issuedRefund.refundedAt !== null && issuedRefund.refundId !== null && issuedRefund.refundId === repeated.refundId && issuedRefund.amountCents === 5000);
+  check("Finance shows the entire refund outstanding when the seller was already paid",
+    openRecovery?.payoutOffsetCents === 0 && openRecovery.recoveredCents === 0 && openRecovery.remainingRecoveryCents === 5000);
+  check("refund recovery preserves the released payout and transfer reference",
+    payoutAfter.netCents === released.netCents && payoutAfter.status === "released" &&
+    payoutAfter.paidAt?.getTime() === released.paidAt?.getTime() && payoutAfter.stripeTransferId === released.stripeTransferId &&
+    await prisma.refundPayoutOffset.count({ where: { claimId: paidReport.claimId } }) === 0);
 } finally {
   await sweep();
   await prisma.$disconnect();

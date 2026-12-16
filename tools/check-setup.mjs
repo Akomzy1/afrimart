@@ -70,7 +70,7 @@ for (const app of ["buyer", "merchant", "ops"]) {
 
 console.log("\nExternal services (setting a key does not implement the integration):");
 for (const name of [
-  "STRIPE_SECRET_KEY", "STRIPE_WEBHOOK_SECRET", "EASYPOST_API_KEY",
+  "STRIPE_SECRET_KEY", "STRIPE_WEBHOOK_SECRET", "EASYPOST_API_KEY", "EASYPOST_ORIGINS",
   "TWILIO_ACCOUNT_SID", "TWILIO_AUTH_TOKEN", "TWILIO_MESSAGING_SERVICE_SID",
   "TWILIO_FROM_NUMBER", "ANTHROPIC_API_KEY", "VOYAGE_API_KEY",
   "S3_BUCKET", "S3_ACCESS_KEY_ID", "S3_SECRET_ACCESS_KEY", "S3_ENDPOINT", "S3_REGION",
@@ -105,7 +105,7 @@ if (process.argv.includes("--database") && databaseUrl && PrismaClient) {
 }
 
 console.log("\nImplementation gaps at takeover:");
-console.log("- Stripe: checkout, verified webhooks, Connect account onboarding, transfers and refunds remain to be wired.");
+console.log("- Stripe: hosted test checkout, payment and refund webhooks, test-mode claim refunds, and test-mode Connect onboarding and transfers are implemented.");
 console.log("- EasyPost and Stripe Tax: checkout still uses local carrier quotes and estimated tax.");
 console.log("- Seller onboarding includes registration, shelf capture, website import and catalogue review. A public WooCommerce pilot passed. Live shelf-extraction provider evaluation remains.");
 console.log("- Cook: scripted recipes; Anthropic/Voyage are not connected.");
