@@ -1,3 +1,4 @@
+import { setTimeout as delay } from "node:timers/promises";
 import type { Prisma, PrismaClient } from "@prisma/client";
 import { prisma } from "../db.js";
 import { getSenders } from "./senders.js";
@@ -55,11 +56,11 @@ export interface DrainResult {
  * Sends everything pending. Called after a transaction commits, and safe to
  * call repeatedly — a failed send stays pending and is retried next time.
  */
-export async function drain(limit = 100, dedupeKey?: string): Promise<DrainResult> {
+export async function drain(limit = 100, dedupeKey?: string, orderId?: string, emailOnly = false): Promise<DrainResult> {
   const senders = getSenders();
   const pending = await prisma.notification.findMany({
-    where: { status: "pending", dedupeKey, OR: [{ nextAttemptAt: null }, { nextAttemptAt: { lte: new Date() } }] },
-    orderBy: { createdAt: "asc" },
+    where: { status: "pending", dedupeKey, orderId, ...(emailOnly && { channel: "email" as const }), OR: [{ nextAttemptAt: null }, { nextAttemptAt: { lte: new Date() } }] },
+    orderBy: [{ createdAt: "asc" }, { id: "asc" }],
     take: limit,
   });
 
@@ -74,17 +75,37 @@ export async function drain(limit = 100, dedupeKey?: string): Promise<DrainResul
       }
       continue;
     }
-    // Finance, the webhook and the outbox worker can drain the same receipt.
-    if (n.template === "refund-issued") {
+    // An immediate drain and a retry worker can see the same email. Claim it
+    // atomically and let an interrupted attempt expire without holding a DB lock.
+    const leaseUntil = new Date(Date.now() + 5 * 60_000);
+    if (n.channel === "email") {
+      if (senders.email.name === "disabled") continue;
       const lease = await prisma.notification.updateMany({
         where: { id: n.id, status: "pending", nextAttemptAt: n.nextAttemptAt },
-        data: { nextAttemptAt: new Date(Date.now() + 5 * 60_000) },
+        data: { nextAttemptAt: leaseUntil },
       });
       if (!lease.count) continue;
     }
+    const owned = { id: n.id, ...(n.channel === "email" && { nextAttemptAt: leaseUntil }) };
     try {
       if (n.channel === "email") {
-        await senders.email.send({ to: n.recipient, subject: n.subject, html: n.body });
+        if (n.template.startsWith("seller-")) {
+          // Never reroute an older order to a newly added inbox.
+          const parcel = n.shipmentId && n.orderId && await prisma.shipment.findFirst({
+            where: { id: n.shipmentId, orderId: n.orderId, store: { orderEmail: n.recipient } },
+            select: { storeId: true },
+          });
+          const stale = !parcel || (n.template === "seller-order-confirmed" &&
+            !await prisma.shipment.count({ where: { storeId: parcel.storeId, orderId: n.orderId!,
+              status: "pending", order: { status: { not: "cancelled" } } } }));
+          if (stale) {
+            await prisma.notification.updateMany({ where: owned, data: { status: "suppressed",
+              lastError: "Seller inbox or order state changed.", nextAttemptAt: null } });
+            result.suppressed++;
+            continue;
+          }
+        }
+        await senders.email.send({ to: n.recipient, subject: n.subject, html: n.body, idempotencyKey: "afrimart/" + n.id });
       } else if (n.channel === "push") {
         const accepted = await senders.push.send({ storeId: n.recipient, title: n.subject, body: n.body });
         if (!accepted) throw new Error("Push service unavailable.");
@@ -103,20 +124,32 @@ export async function drain(limit = 100, dedupeKey?: string): Promise<DrainResul
         }
       }
 
-      await prisma.notification.update({
-        where: { id: n.id },
-        data: { status: "sent", nextAttemptAt: null, sentAt: new Date(), attempts: { increment: 1 } },
+      await prisma.notification.updateMany({
+        where: owned,
+        data: { status: "sent", lastError: null, nextAttemptAt: null, sentAt: new Date(), attempts: { increment: 1 } },
       });
       result.sent++;
       result.byTemplate[n.template] = (result.byTemplate[n.template] ?? 0) + 1;
-    } catch (e) {
-      await prisma.notification.update({
-        where: { id: n.id },
-        data: { attempts: { increment: 1 }, nextAttemptAt: null, lastError: String((e as Error).message).slice(0, 500) },
+    } catch {
+      const exhausted = n.channel === "email" && n.attempts >= 7;
+      await prisma.notification.updateMany({
+        where: owned,
+        data: { attempts: { increment: 1 }, status: exhausted ? "failed" : "pending",
+          nextAttemptAt: n.channel === "email" && !exhausted ? new Date(Date.now() + 30_000 * 2 ** n.attempts) : null,
+          lastError: "Notification delivery failed." },
       });
       result.failed++;
     }
   }
 
   return result;
+}
+
+export async function runEmailWorker(signal: AbortSignal) {
+  while (!signal.aborted) {
+    try {
+      if (getSenders().email.name !== "disabled") await drain(25, undefined, undefined, true);
+    } catch { console.warn("Could not check pending order emails. Retrying."); }
+    await delay(5000, undefined, { signal, ref: false }).catch(() => undefined);
+  }
 }

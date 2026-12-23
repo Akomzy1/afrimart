@@ -19,9 +19,16 @@ type Item = {
 };
 export type CheckoutSnapshot = {
   delivery?: {
-    source: "easypost" | "estimate";
+    source: "easypost" | "estimate" | "mixed";
     destination: { street: string; city: string; state: string; zip: string };
-    parcels: { storeId: string; temperatureClass: TemperatureClass; carrier: string; service: string; cents: number; transitDays: number }[];
+    parcels: {
+      source?: "easypost" | "estimate";
+      labelInput?: {
+        origin: { street: string; city: string; state: string; zip: string };
+        parcel: { length: number; width: number; height: number; weight: number };
+      };
+      storeId: string; temperatureClass: TemperatureClass; carrier: string; service: string; cents: number; coldPackCents?: number; transitDays: number;
+    }[];
   };
   shippingCents: number;
   taxCents: number;
@@ -87,8 +94,8 @@ export async function settleSession(session: Pick<Stripe.Checkout.Session, "id" 
     await queueMerchantAlerts(tx, id);
     await tx.checkoutAttempt.update({ where: { id }, data: { orderId: id, status: "paid" } });
     return true;
-  });
-  if (created) await drain();
+  }, { timeout: 20000 });
+  if (created) await drain(100, undefined, id);
 }
 
 export async function checkoutResult(attempt: CheckoutAttempt) {

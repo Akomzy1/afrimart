@@ -1,5 +1,6 @@
 "use client";
 
+import { CarrierTracking, parcelStatus } from "../../../orders/Tracking";
 import { use } from "react";
 import Link from "next/link";
 import { trpc } from "@afrimart/api-client";
@@ -18,7 +19,7 @@ import { ClaimCard, flagIcon, longDate, money, reasonLabel } from "../report-kit
  */
 export default function OrderPage({ params }: { params: Promise<{ orderId: string }> }) {
   const { orderId } = use(params);
-  const order = trpc.orders.detail.useQuery({ orderId });
+  const order = trpc.orders.detail.useQuery({ orderId }, { refetchInterval: 60_000 });
 
   if (order.isLoading) return <p className="od-note">Loading your order…</p>;
   if (order.isError || !order.data) {
@@ -36,7 +37,7 @@ export default function OrderPage({ params }: { params: Promise<{ orderId: strin
   const itemCount = o.parcels.reduce((n, p) => n + p.items.reduce((m, i) => m + i.quantity, 0), 0);
   const itemsCents = o.parcels.reduce((n, p) => n + p.items.reduce((m, i) => m + i.lineTotalCents, 0), 0);
   const parcelWord = o.parcels.length === 1 ? "one parcel" : o.parcels.length === 2 ? "two parcels" : `${o.parcels.length} parcels`;
-  const awaitingDelivery = o.parcels.some((p) => p.status !== "delivered" && p.status !== "declined");
+  const awaitingDelivery = o.status !== "cancelled" && o.parcels.some((p) => p.status !== "delivered" && p.status !== "declined");
 
   return (
     <>
@@ -59,13 +60,14 @@ export default function OrderPage({ params }: { params: Promise<{ orderId: strin
 
         <div className="od-wrap">
           <div className="od-claims">
+            {o.cancellation && <ClaimCard claim={o.cancellation} what="Cancelled order" />}
             {o.parcels.flatMap((p) =>
               p.claims.map((c) => (
                 <ClaimCard
                   key={c.id}
                   claim={c}
                   what={
-                    c.kind === "parcel"
+                    c.reason === "seller_declined" ? `Parcel declined by ${p.storeName}` : c.kind === "parcel"
                       ? `Parcel from ${p.storeName} hasn't arrived`
                       : `${c.itemIds
                           .map((id) => p.items.find((i) => i.id === id))
@@ -84,10 +86,11 @@ export default function OrderPage({ params }: { params: Promise<{ orderId: strin
                 <div className="hd">
                   <span className="eyebrow">From {p.storeName}</span>
                   <span className={`st ${p.status === "delivered" ? "badge-done" : "badge-late"}`}>
-                    {p.status === "declined" ? "Declined by seller" : p.status === "delivered" ? "Delivered" : p.estimatedDelivery ? `Expected ${longDate(p.estimatedDelivery)}` : "On its way"}
+                    {o.status === "cancelled" ? "Cancelled" : parcelStatus(p)}
                   </span>
                 </div>
 
+                {o.status !== "cancelled" && <CarrierTracking parcel={p} />}
                 {p.items.map((i) => (
                   <div className="od-li" key={i.id}>
                     <div className="th">
@@ -105,7 +108,7 @@ export default function OrderPage({ params }: { params: Promise<{ orderId: strin
                               ? "Report not approved"
                               : "Report under review"}
                         </span>
-                      ) : p.itemReportBlock === null ? (
+                      ) : o.status !== "cancelled" && p.itemReportBlock === null ? (
                         <Link className="rp" href={`/account/orders/${o.orderId}/report/${p.shipmentId}?item=${i.id}`}>
                           {flagIcon}Report a problem
                         </Link>
@@ -120,15 +123,15 @@ export default function OrderPage({ params }: { params: Promise<{ orderId: strin
                   </div>
                 ))}
 
-                {p.status !== "delivered" && p.status !== "declined" && (
+                {o.status !== "cancelled" && p.status !== "delivered" && p.status !== "declined" && (
                   <div className="od-pfoot">
                     <span className="eta">
                       <TruckIcon />
                       {p.parcelClaim
                         ? "You've reported this parcel"
-                        : p.estimatedDelivery
-                          ? `On its way — expected ${longDate(p.estimatedDelivery)}`
-                          : "On its way"}
+                        : p.estimatedDelivery && p.status !== "exception"
+                          ? `Estimated arrival ${longDate(p.estimatedDelivery)}`
+                          : parcelStatus(p)}
                     </span>
                     {!p.parcelClaim && p.parcelReportBlock === null && (
                       <Link className="rp" href={`/account/orders/${o.orderId}/report-parcel/${p.shipmentId}`}>

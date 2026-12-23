@@ -47,6 +47,7 @@ export interface Parcel {
   temperatureClass: TemperatureClass;
   lines: AssignedLine[];
   weightOz: number;
+  dimensions: { lengthIn: number; widthIn: number; heightIn: number };
   /** What the carrier actually bills on: max(actual, dimensional). */
   billableWeightOz: number;
   /** Live carrier quote for this parcel. Passed through to the buyer (CART-5). */

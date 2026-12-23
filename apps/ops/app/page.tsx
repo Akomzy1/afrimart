@@ -458,7 +458,11 @@ function Onboarding({ canWrite }: { canWrite: boolean }) {
 function Fulfilment() {
   const utils = trpc.useUtils();
   const rows = trpc.admin.fulfilment.useQuery();
-  const intervene = trpc.admin.interveneShipment.useMutation({ onSuccess: () => utils.admin.fulfilment.invalidate() });
+  const intervene = trpc.admin.interveneShipment.useMutation({ onSuccess: () => {
+    utils.admin.fulfilment.invalidate();
+    utils.admin.refundClaims.invalidate();
+    utils.admin.reconciliation.invalidate();
+  } });
 
   if (rows.isLoading) return <p className="op-note">Loading open shipments…</p>;
   if (rows.isError) return <p className="op-note">Couldn&apos;t reach the backend.</p>;
@@ -473,6 +477,10 @@ function Fulfilment() {
         stuck so it can be chased before the buyer notices rather than after.
       </p>
 
+      {intervene.isError && <p className="op-err" role="alert">{intervene.error.message}</p>}
+      {intervene.isSuccess && intervene.variables.action === "cancel_order" && (
+        <p className="op-note">Order cancelled. Finance reviews refunds separately.</p>
+      )}
       {stuck.length > 0 && (
         <div className="op-cards">
           <div className="op-card alert">

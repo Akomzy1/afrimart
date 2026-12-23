@@ -46,6 +46,9 @@ export function ShippingLabel({ shipmentId, onPrinted }: { shipmentId: string; o
       {url ? <a className="mr-bigbtn green" href={url} target="_blank" rel="noopener noreferrer" onClick={() => setOpened(true)}>
         <ShipCheckIcon /> Open label PDF
       </a> : <button type="button" className="mr-bigbtn disabled" disabled>Preparing label…</button>}
+      {label.data?.kind === "issued" && label.data.sandbox && (
+        <div className="mr-barhint">EasyPost test label · 4 × 6 inches. No postage. Do not mail.</div>
+      )}
       {label.data?.kind === "test" && <div className="mr-barhint">Test label · No postage. Print at 100%.</div>}
       {opened && onPrinted && <button type="button" className="mr-secondary" onClick={onPrinted}>I’ve printed it · Continue packing</button>}
     </div>

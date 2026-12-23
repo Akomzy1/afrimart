@@ -22,14 +22,28 @@ import type { BasketLine, CandidateListing, RoutingPlan } from "../routing/types
  * the quote a buyer approves is the plan that gets shipped.
  */
 
+function parcelSource(carrier: LocalCarrierGateway, storeId: string) {
+  return carrier instanceof EasyPostRates && !carrier.usesEstimate(storeId) ? "easypost" as const : "estimate" as const;
+}
+
 function deliveryQuote(plan: RoutingPlan, carrier: LocalCarrierGateway) {
-  const source = carrier instanceof EasyPostRates ? "easypost" as const : "estimate" as const;
+  const sources = new Set(plan.parcels.map(p => parcelSource(carrier, p.storeId)));
+  const source = sources.size > 1 ? "mixed" as const : sources.has("easypost") ? "easypost" as const : "estimate" as const;
   const parcels = plan.parcels.map(p => ({
+    ...(source === "mixed" ? { source: parcelSource(carrier, p.storeId) } : {}),
     storeId: p.storeId, temperatureClass: p.temperatureClass, carrier: p.carrier,
     service: p.service, cents: p.carrierCostCents, transitDays: p.transitDays,
   })).sort((a, b) => a.storeId.localeCompare(b.storeId) || a.temperatureClass.localeCompare(b.temperatureClass));
   const key = createHash("sha256").update(JSON.stringify({ source, parcels })).digest("hex");
-  return { source, parcels, key };
+  // Persist the packed size and origin for fulfilment, never expose them to the buyer.
+  const saved = parcels.map(p => {
+    const group = plan.parcels.find(g => g.storeId === p.storeId && g.temperatureClass === p.temperatureClass)!;
+    if (!(carrier instanceof EasyPostRates) || carrier.usesEstimate(p.storeId)) return { ...p, coldPackCents: group.coldPackCostCents };
+    const origin = carrier.originFor(p.storeId)!;
+    const { lengthIn: length, widthIn: width, heightIn: height } = group.dimensions;
+    return { ...p, coldPackCents: group.coldPackCostCents, labelInput: { origin, parcel: { length, width, height, weight: group.weightOz } } };
+  });
+  return { source, parcels: saved, key };
 }
 
 const basketInput = z.object({
@@ -147,6 +161,7 @@ export const checkoutRouter = router({
     const parcels = plan.parcels.map((p, index) => ({
       ...pricing.parcels[index],
       storeId: p.storeId,
+      shippingSource: parcelSource(carrier, p.storeId),
       transitDays: p.transitDays,
       carrier: p.carrier,
       service: p.service,
@@ -232,7 +247,7 @@ export const checkoutRouter = router({
 
       const pricing = priceOrder(plan, input.destination.state);
       const delivery = deliveryQuote(plan, carrier);
-      if ((input.shippingQuoteKey || delivery.source === "easypost") && input.shippingQuoteKey !== delivery.key) {
+      if ((input.shippingQuoteKey || delivery.source !== "estimate") && input.shippingQuoteKey !== delivery.key) {
         throw new TRPCError({ code: "CONFLICT", message: "Your delivery quote changed. Review the carrier, service and price before paying." });
       }
       if (pricing.totalCents !== input.expectedTotalCents) {

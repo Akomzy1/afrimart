@@ -1,5 +1,7 @@
+import { requestSignInCode, consumeSignInCode } from "../auth/signInCodes.js";
 import { createHash } from "node:crypto";
 import { isDevelopment } from "../runtime.js";
+import { issueLabel, prepareLabel, requirePaidParcel } from "../shipping/easyPostLabels.js";
 import { testLabelPdf } from "../shipping/testLabel.js";
 import { LocalCarrierGateway } from "../shipping/carrier.js";
 import { z } from "zod";
@@ -16,6 +18,9 @@ import { DashboardUnavailable, payoutDashboard } from "../payments/dashboard.js"
 import { payoutSetupLink, payoutSetupStatus } from "../payments/connect.js";
 import { CONTROLLED_CATEGORY_LABEL, isHomeTier, permitStatement } from "../quality/listingStandards.js";
 
+import { requestRefundReview } from "../quality/unfulfilled.js";
+import { queueOrderEmails } from "../notifications/orderEmails.js";
+import { deriveOrderStatus } from "../notifications/state.js";
 import { deliveryInput, matchDelivery, receiveDelivery, releaseReservations } from "../catalogue/delivery.js";
 import { readDelivery } from "../catalogue/providers.js";
 import { deviceInput, vapidConfig } from "../notifications/webPush.js";
@@ -154,7 +159,7 @@ export const merchantRouter = router({
     .query(async ({ ctx, input }) => {
       const parcel = await prisma.shipment.findFirst({
         where: { id: input.shipmentId, storeId: ctx.storeId },
-        select: { id: true, orderId: true, status: true, labelUrl: true, order: { select: { status: true } } },
+        select: { id: true, orderId: true, status: true, labelUrl: true, easyPostShipmentId: true, order: { select: { status: true } } },
       });
       if (!parcel) throw new TRPCError({ code: "NOT_FOUND", message: "That order is no longer available." });
       if (parcel.status === "pending" || parcel.status === "declined" || parcel.order.status === "cancelled") {
@@ -162,10 +167,10 @@ export const merchantRouter = router({
       }
       if (parcel.labelUrl) {
         const url = URL.canParse(parcel.labelUrl) ? new URL(parcel.labelUrl) : null;
-        if (url?.protocol === "https:" && !url.username && !url.password) return { kind: "issued" as const, url: url.href };
+        if (url?.protocol === "https:" && !url.username && !url.password) return { kind: "issued" as const, url: url.href, sandbox: Boolean(parcel.easyPostShipmentId) };
         throw new TRPCError({ code: "PRECONDITION_FAILED", message: "The saved carrier label could not be opened." });
       }
-      if (!isDevelopment()) throw new TRPCError({ code: "PRECONDITION_FAILED", message: "The carrier label is not available yet." });
+      if (parcel.easyPostShipmentId || !isDevelopment()) throw new TRPCError({ code: "PRECONDITION_FAILED", message: "The carrier label is not available yet." });
       return { kind: "test" as const, pdf: (await testLabelPdf(parcel, input.paper)).toString("base64") };
     }),
 
@@ -174,6 +179,7 @@ export const merchantRouter = router({
     .input(z.object({ shipmentId: z.string() }))
     .mutation(async ({ input, ctx }) => {
       const where = { id: input.shipmentId, storeId: ctx.storeId };
+      const quote = await prepareLabel(where.id, where.storeId);
       const fallbackTracking = `TRK${input.shipmentId.slice(-8).toUpperCase()}`;
       return prisma.$transaction(async (tx) => {
         // Cancellation takes a write lock on this order before cancelling its pickups.
@@ -183,17 +189,22 @@ export const merchantRouter = router({
         `;
         if (!order) throw new TRPCError({ code: "NOT_FOUND", message: "That order is no longer available." });
         if (order.status === "cancelled") throw new TRPCError({ code: "CONFLICT", message: "This order has been cancelled." });
-        // Check the status and preserve any carrier tracking number in the same write.
-        const accepted = await tx.$executeRaw`
-          UPDATE "Shipment"
-          SET "status" = 'label_created', "trackingNumber" = COALESCE("trackingNumber", ${fallbackTracking}),
-              "updatedAt" = CURRENT_TIMESTAMP
-          WHERE "id" = ${where.id} AND "storeId" = ${where.storeId} AND "status" = 'pending'
-        `;
-        const shipment = await tx.shipment.findFirst({ where });
-        if (!shipment) throw new TRPCError({ code: "NOT_FOUND", message: "That order is no longer available." });
+        await tx.$queryRaw`SELECT "id" FROM "Shipment" WHERE "id" = ${where.id} FOR UPDATE`;
+        let shipment = await tx.shipment.findFirstOrThrow({ where });
         if (shipment.status === "declined") throw new TRPCError({ code: "CONFLICT", message: "This order has already been declined." });
+        const accepted = shipment.status === "pending";
         if (accepted) {
+          if (Boolean(quote) !== Boolean(shipment.easyPostShipmentId)) {
+            throw new TRPCError({ code: "CONFLICT", message: "Check this shipment again before packing." });
+          }
+          if (quote) {
+            await tx.$queryRaw`SELECT id FROM "Payment" WHERE "orderId" = ${shipment.orderId} FOR SHARE`;
+            await requirePaidParcel(tx, shipment.orderId, shipment.id);
+          }
+          const issued = quote && shipment.easyPostShipmentId
+            ? await issueLabel(shipment.id, shipment.easyPostShipmentId, quote)
+            : { trackingNumber: shipment.trackingNumber ?? fallbackTracking };
+          shipment = await tx.shipment.update({ where, data: { ...issued, status: "label_created" } });
           const requestedAt = shipment.updatedAt;
           const testWindow = isDevelopment() && !shipment.labelUrl
             ? new LocalCarrierGateway().testPickupWindow(requestedAt) : null;
@@ -202,8 +213,8 @@ export const merchantRouter = router({
             ...(testWindow && { state: "test_scheduled", ...testWindow }),
           } });
         }
-        return shipment;
-      });
+        return { id: shipment.id, updatedAt: shipment.updatedAt, status: shipment.status, trackingNumber: shipment.trackingNumber };
+      }, { timeout: 40000 });
     }),
 
   decline: merchantProcedure
@@ -211,7 +222,17 @@ export const merchantRouter = router({
     .mutation(async ({ input, ctx }) => {
       const where = { id: input.shipmentId, storeId: ctx.storeId };
       return prisma.$transaction(async (tx) => {
-        await tx.shipment.updateMany({
+        const [order] = await tx.$queryRaw<{ id: string; status: import("@prisma/client").OrderStatus }[]>`
+          SELECT o.id, o.status FROM "Order" o JOIN "Shipment" s ON s."orderId" = o.id
+          WHERE s.id = ${where.id} AND s."storeId" = ${where.storeId} FOR UPDATE OF o`;
+        if (!order) throw new TRPCError({ code: "NOT_FOUND", message: "That order is no longer available." });
+        if (order.status === "cancelled") {
+          const prior = await tx.shipment.findFirst({ where: { ...where, status: "declined", declineReason: input.reason },
+            select: { status: true, declineReason: true } });
+          if (prior) return prior;
+          throw new TRPCError({ code: "CONFLICT", message: "This order has been cancelled." });
+        }
+        const changed = await tx.shipment.updateMany({
           where: { ...where, status: "pending" },
           data: { status: "declined", declineReason: input.reason },
         });
@@ -219,7 +240,13 @@ export const merchantRouter = router({
         if (!parcel) throw new TRPCError({ code: "NOT_FOUND", message: "That order is no longer available." });
         if (parcel.status !== "declined") throw new TRPCError({ code: "CONFLICT", message: "Only a new order can be declined." });
         if (parcel.declineReason !== input.reason) throw new TRPCError({ code: "CONFLICT", message: "A different reason has already been recorded." });
+        if (!changed.count) return parcel;
         await releaseReservations(tx, where);
+        const parcels = await tx.shipment.findMany({ where: { orderId: order.id }, select: { status: true } });
+        const next = deriveOrderStatus(parcels.map(s => s.status), order.status);
+        if (next !== order.status) await tx.order.update({ where: { id: order.id }, data: { status: next } });
+        await requestRefundReview(tx, order.id, next === "cancelled" ? undefined : input.shipmentId);
+        await queueOrderEmails(tx, order.id, next === "cancelled" ? { type: "cancelled" } : { type: "declined", shipmentId: where.id });
         return parcel;
       });
     }),
@@ -278,7 +305,10 @@ export const merchantRouter = router({
         throw new TRPCError({ code: "BAD_REQUEST", message: "Photograph the open box before you hand it over." });
       }
       if (shipment.status === "pending") throw new TRPCError({ code: "CONFLICT", message: "Accept the order before handing it over." });
-      return tx.shipment.update({ where: { id: shipment.id }, data: { status: "picked_up" } });
+      const result = await tx.shipment.updateMany({ where: { id: shipment.id, status: "label_created" },
+        data: { status: "picked_up", ...(shipment.easyPostTrackerId && { nextTrackingAt: new Date() }) } });
+      if (result.count) await queueOrderEmails(tx, shipment.orderId, { type: "shipped", shipmentId: shipment.id });
+      return { id: shipment.id, status: result.count ? "picked_up" as const : shipment.status };
     })),
 
   /* ------------------------------------------------------------ QC-1 */
@@ -668,6 +698,32 @@ export const merchantRouter = router({
    * store's own connected account and returned; it is never stored, since a
    * login link is single-use and expires within minutes.
    */
+  orderEmail: merchantProcedure.query(({ ctx }) => prisma.store.findUniqueOrThrow({
+    where: { id: ctx.storeId }, select: { orderEmail: true },
+  })),
+  requestOrderEmail: merchantProcedure.input(z.object({ email: z.string().trim().email().max(254).toLowerCase() }))
+    .mutation(async ({ ctx, input }) => {
+      await requestSignInCode({ kind: "store", identifier: input.email, purpose: "order_email", storeId: ctx.storeId });
+      return { requested: true };
+    }),
+  confirmOrderEmail: merchantProcedure.input(z.object({
+    email: z.string().trim().email().max(254).toLowerCase(), code: z.string().regex(/^\d{6}$/),
+  })).mutation(async ({ ctx, input }) => {
+    const binding = await consumeSignInCode({ kind: "store", purpose: "order_email", storeId: ctx.storeId,
+      identifier: input.email, code: input.code });
+    if (binding.storeIdAtIssue !== ctx.storeId || binding.storePhoneVersion == null) throw new TRPCError({ code: "UNAUTHORIZED" });
+    return prisma.store.update({ where: { id: ctx.storeId, ownerPhoneVersion: binding.storePhoneVersion },
+      data: { orderEmail: input.email }, select: { orderEmail: true } });
+  }),
+  disableOrderEmail: merchantProcedure.mutation(async ({ ctx }) => {
+    await prisma.$transaction([
+      prisma.authCode.updateMany({ where: { purpose: "order_email", storeIdAtIssue: ctx.storeId, consumedAt: null },
+        data: { consumedAt: new Date() } }),
+      prisma.store.update({ where: { id: ctx.storeId }, data: { orderEmail: null } }),
+    ]);
+    return { disabled: true };
+  }),
+
   payoutSetupStatus: merchantProcedure.query(({ ctx }) => payoutSetupStatus(ctx.storeId)),
   payoutSetupLink: merchantProcedure.input(z.object({ email: z.string().trim().email().max(254).optional() }).optional())
     .mutation(({ ctx, input }) => payoutSetupLink(ctx.storeId, input?.email)),

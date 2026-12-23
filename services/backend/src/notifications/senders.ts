@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { Prisma } from "@prisma/client";
@@ -7,15 +8,14 @@ import { assertDevOnlyAllowed, isDevelopment } from "../runtime.js";
 /**
  * Delivery channels, each behind an interface.
  *
- * NTF-2 email, NTF-4 merchant SMS, and merchant web push. None of the three
- * providers are wired yet, and the point of the interfaces is that none of
- * them need to be for the pipeline above to be correct and testable.
+ * NTF-2 email, NTF-4 merchant SMS and merchant web push.
  */
 
 export interface EmailMessage {
   to: string;
   subject: string;
   html: string;
+  idempotencyKey?: string;
 }
 
 export interface EmailSender {
@@ -40,12 +40,42 @@ export class FileEmailSender implements EmailSender {
   }
 
   async send(message: EmailMessage): Promise<void> {
-    this.captured.push(message);
+    assertDevOnlyAllowed();
     await mkdir(this.dir, { recursive: true });
     const stamp = new Date().toISOString().replace(/[:.]/g, "-");
     const slug = message.subject.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 60);
-    await writeFile(path.join(this.dir, `${stamp}_${slug}.html`), message.html, "utf8");
+    await writeFile(path.join(this.dir, `${stamp}_${slug}_${randomUUID()}.html`), message.html, "utf8");
+    this.captured.push(message);
   }
+}
+
+/** Opt in explicitly. Never expose the provider response or credentials in logs. */
+export class ResendEmailSender implements EmailSender {
+  readonly name = "resend";
+  constructor(private readonly token: string, private readonly from: string) {}
+
+  async send(message: EmailMessage) {
+    const response = await fetch("https://api.resend.com/emails", {
+      method: "POST", redirect: "error", signal: AbortSignal.timeout(12000),
+      headers: { Authorization: "Bearer " + this.token, "Content-Type": "application/json",
+        "Idempotency-Key": message.idempotencyKey ?? randomUUID() },
+      body: JSON.stringify({ from: this.from, to: [message.to], subject: message.subject, html: message.html }),
+    });
+    if (!response.ok) throw new Error("Email delivery failed (HTTP " + response.status + ")");
+    const result = await response.json() as { id?: string };
+    if (!result.id) throw new Error("Email delivery was not confirmed");
+  }
+}
+
+export function defaultEmailSender(env: NodeJS.ProcessEnv = process.env): EmailSender {
+  const key = env.RESEND_API_KEY?.trim();
+  const from = env.EMAIL_FROM?.trim();
+  if (env.EMAIL_ENABLED === "yes") {
+    if (!key || !from || /[\r\n]/.test(from)) throw new Error("Configure RESEND_API_KEY and EMAIL_FROM to enable email.");
+    return new ResendEmailSender(key, from);
+  }
+  if (isDevelopment(env)) return new FileEmailSender();
+  return { name: "disabled", async send() { throw new Error("Email delivery is disabled"); } };
 }
 
 /** Collects in memory only. For tests that assert on what would have been sent. */
@@ -192,7 +222,7 @@ export interface Senders {
 }
 
 let senders: Senders = {
-  email: new FileEmailSender(),
+  email: defaultEmailSender(),
   push: new BrowserPushSender(),
   sms: defaultSmsSender(),
 };

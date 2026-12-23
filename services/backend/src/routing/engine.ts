@@ -94,6 +94,7 @@ export async function route(
       temperatureClass: head.temperatureClass,
       lines: group,
       weightOz,
+      dimensions,
       billableWeightOz: choice.quote.billableWeightOz,
       carrierCostCents: choice.quote.costCents,
       coldPackCostCents: await carrier.coldPackCostCents(spec),

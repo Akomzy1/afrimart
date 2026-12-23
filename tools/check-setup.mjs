@@ -70,7 +70,7 @@ for (const app of ["buyer", "merchant", "ops"]) {
 
 console.log("\nExternal services (setting a key does not implement the integration):");
 for (const name of [
-  "STRIPE_SECRET_KEY", "STRIPE_WEBHOOK_SECRET", "EASYPOST_API_KEY", "EASYPOST_ORIGINS",
+  "STRIPE_SECRET_KEY", "STRIPE_WEBHOOK_SECRET", "EASYPOST_API_KEY", "EASYPOST_ORIGINS", "EASYPOST_WEBHOOK_SECRET",
   "TWILIO_ACCOUNT_SID", "TWILIO_AUTH_TOKEN", "TWILIO_MESSAGING_SERVICE_SID",
   "TWILIO_FROM_NUMBER", "ANTHROPIC_API_KEY", "VOYAGE_API_KEY",
   "S3_BUCKET", "S3_ACCESS_KEY_ID", "S3_SECRET_ACCESS_KEY", "S3_ENDPOINT", "S3_REGION",
@@ -106,10 +106,17 @@ if (process.argv.includes("--database") && databaseUrl && PrismaClient) {
 
 console.log("\nImplementation gaps at takeover:");
 console.log("- Stripe: hosted test checkout, payment and refund webhooks, test-mode claim refunds, and test-mode Connect onboarding and transfers are implemented.");
-console.log("- EasyPost and Stripe Tax: checkout still uses local carrier quotes and estimated tax.");
+console.log("- Shipping: checkout supports EasyPost rates for configured origins. Cart previews and tax use estimates.");
 console.log("- Seller onboarding includes registration, shelf capture, website import and catalogue review. A public WooCommerce pilot passed. Live shelf-extraction provider evaluation remains.");
 console.log("- Cook: scripted recipes; Anthropic/Voyage are not connected.");
-console.log("- Email and web push: local/in-memory senders; real delivery remains to be implemented.");
+if (backend.EMAIL_ENABLED === "yes") {
+  const configured = present("RESEND_API_KEY") && present("EMAIL_FROM") && !/[\r\n]/.test(backend.EMAIL_FROM);
+  report(configured ? "OK" : "FAIL", "EMAIL_ENABLED", configured
+    ? "Resend configured, delivery unverified" : "set RESEND_API_KEY and EMAIL_FROM");
+} else {
+  report("INFO", "EMAIL_ENABLED", "external email is disabled. Local development saves HTML in .mail");
+}
+console.log("- Web push uses a local sender.");
 console.log(`\n${failures ? `${failures} setup problem(s) found.` : "Basic configuration checks passed."} Provider integration and end-to-end flows are not checked.`);
 console.log(`Project instructions: ${fileURLToPath(new URL("CLAUDE.md", root))}`);
 process.exitCode = failures ? 1 : 0;

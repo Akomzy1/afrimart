@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { trpc } from "@afrimart/api-client";
 import { CameraIcon, CheckIcon, ChevronLeftIcon } from "@afrimart/ui";
+import { OrderEmail } from "./OrderEmail";
 import { DOCUMENT_PHOTO, PhotoCamera } from "./PhotoCamera";
 
 /**
@@ -236,6 +237,8 @@ export function SupportThread({ onBack }: { onBack: () => void }) {
             </>}
             {onboarding.isError && <p role="alert">{onboarding.error.message}</p>}
           </div>
+          <OrderEmail />
+
           {/* Which words, and which options, depend on the shop's standing; show neither until it has loaded. */}
           {s && (
             <div className="b-in support">

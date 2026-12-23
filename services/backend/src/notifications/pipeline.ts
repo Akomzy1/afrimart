@@ -1,7 +1,8 @@
 import { prisma } from "../db.js";
 import { canAdvanceOrder, canAdvanceShipment, deriveOrderStatus, mapCarrierStatus } from "./state.js";
 import { enqueue } from "./outbox.js";
-import { orderRefFor, renderEmail, shippedTemplateFor, subjectFor, type EmailItem } from "./render.js";
+import { queueOrderEmails } from "./orderEmails.js";
+import { orderRefFor, renderEmail, subjectFor, type EmailItem } from "./render.js";
 
 /**
  * NTF-1/NTF-2/NTF-3 — carrier events in, order state and notifications out.
@@ -20,6 +21,7 @@ export interface TrackingEvent {
   occurredAt: Date;
   carrier?: string;
   trackingNumber?: string;
+  easyPost?: { trackerId: string; shipmentId: string };
   payload?: unknown;
 }
 
@@ -29,17 +31,6 @@ export interface HandleResult {
   shipmentStatus?: string;
   orderStatus?: string;
   queued: string[];
-}
-
-const money = (cents: number) => `$${(cents / 100).toFixed(2)}`;
-
-function itemsFor(items: { nameSnapshot: string; packSizeSnapshot: string; quantity: number; unitPriceCents: number; lineTotalCents: number }[], sellerName: string): EmailItem[] {
-  return items.map((i) => ({
-    name: i.nameSnapshot,
-    subtitle: `${i.packSizeSnapshot} · ${sellerName}`,
-    lineTotal: money(i.lineTotalCents),
-    quantityLine: `${i.quantity} × ${money(i.unitPriceCents)}`,
-  }));
 }
 
 /**
@@ -52,71 +43,79 @@ function itemsFor(items: { nameSnapshot: string; packSizeSnapshot: string; quant
  *   - a backwards move (an out-of-order delivery scan)
  */
 export async function handleTrackingEvent(event: TrackingEvent): Promise<HandleResult> {
-  const mapped = mapCarrierStatus(event.status);
+  return prisma.$transaction(async (tx): Promise<HandleResult> => {
+    // Serialize sibling parcels before deriving the order and queuing receipts.
+    await tx.$queryRaw`SELECT o."id" FROM "Order" o JOIN "Shipment" s ON s."orderId" = o."id"
+      WHERE s."id" = ${event.shipmentId} FOR UPDATE OF o`;
+    await tx.$queryRaw`SELECT "id" FROM "Shipment" WHERE "id" = ${event.shipmentId} FOR UPDATE`;
+    const mapped = mapCarrierStatus(event.status);
 
-  // Deduplicate first, outside the work: a replayed webhook should cost a
-  // single unique-constraint failure, not a re-render of every email.
-  try {
-    await prisma.webhookEvent.create({
-      data: {
-        provider: event.provider,
-        providerEventId: event.providerEventId,
-        shipmentId: event.shipmentId,
-        rawStatus: event.status,
-        occurredAt: event.occurredAt,
-        payload: (event.payload ?? {}) as object,
-      },
-    });
-  } catch (e) {
-    if ((e as { code?: string }).code === "P2002") {
-      return { applied: false, reason: "duplicate", queued: [] };
+    const recorded = await tx.webhookEvent.createMany({
+        skipDuplicates: true,
+        data: {
+          provider: event.provider,
+          providerEventId: event.providerEventId,
+          shipmentId: event.shipmentId,
+          rawStatus: event.status,
+          occurredAt: event.occurredAt,
+          payload: (event.payload ?? {}) as object,
+        },
+      });
+    if (!recorded.count) return { applied: false, reason: "duplicate", queued: [] };
+
+    if (!mapped) {
+      await tx.webhookEvent.update({
+        where: { providerEventId: event.providerEventId },
+        data: { processedAt: new Date(), ignoredReason: `unmapped carrier status "${event.status}"` },
+      });
+      return { applied: false, reason: "unmapped", queued: [] };
     }
-    throw e;
-  }
 
-  if (!mapped) {
-    await prisma.webhookEvent.update({
-      where: { providerEventId: event.providerEventId },
-      data: { processedAt: new Date(), ignoredReason: `unmapped carrier status "${event.status}"` },
-    });
-    return { applied: false, reason: "unmapped", queued: [] };
-  }
-
-  const shipment = await prisma.shipment.findUnique({
-    where: { id: event.shipmentId },
-    include: {
-      items: true,
-      store: { include: { hubMetro: true } },
-      order: { include: { buyer: true, shipments: { orderBy: { createdAt: "asc" } } } },
-    },
-  });
-  if (!shipment) return { applied: false, reason: "unknown shipment", queued: [] };
-
-  if (!canAdvanceShipment(shipment.status, mapped)) {
-    // The out-of-order case: a delivered parcel must not revert to in-transit.
-    await prisma.webhookEvent.update({
-      where: { providerEventId: event.providerEventId },
-      data: {
-        processedAt: new Date(),
-        ignoredReason: `would move ${shipment.status} -> ${mapped}, which is not forward`,
+    const shipment = await tx.shipment.findUnique({
+      where: { id: event.shipmentId },
+      include: {
+        order: { include: { shipments: true } },
       },
     });
-    return { applied: false, reason: "out-of-order", shipmentStatus: shipment.status, queued: [] };
-  }
+    if (!shipment) return { applied: false, reason: "unknown shipment", queued: [] };
 
-  const parcels = shipment.order.shipments;
-  const total = parcels.length;
-  const index = parcels.findIndex((p) => p.id === shipment.id) + 1;
-  // CART-6 / the email spec: no enumeration when there is only one parcel.
-  const parcelLabel = total > 1 ? `Parcel ${index} of ${total}` : null;
-  const orderRef = `AM-${shipment.orderId.slice(-7).toUpperCase()}`;
-  const queued: string[] = [];
+    const ep = event.easyPost;
+    if (shipment.order.status === "cancelled" || (shipment.easyPostTrackerId || ep) && (
+      !ep || ep.trackerId !== shipment.easyPostTrackerId || ep.shipmentId !== shipment.easyPostShipmentId ||
+      shipment.carrier !== event.carrier || shipment.trackingNumber !== event.trackingNumber ||
+      !shipment.packingPhotoUrl || !["picked_up", "in_transit", "exception"].includes(shipment.status) ||
+      (shipment.carrierUpdatedAt && shipment.carrierUpdatedAt > event.occurredAt)
+    )) {
+      await tx.webhookEvent.update({ where: { providerEventId: event.providerEventId },
+        data: { processedAt: new Date(), ignoredReason: "Inactive, mismatched or stale tracker" } });
+      return { applied: false, reason: "inactive", queued: [] };
+    }
 
-  const applied = await prisma.$transaction(async (tx) => {
+    const scan = ep ? { carrierStatus: event.status, carrierUpdatedAt: event.occurredAt } : {};
+    if (ep && shipment.status === mapped && shipment.carrierStatus !== event.status &&
+        !(shipment.carrierStatus === "out_for_delivery" && event.status === "in_transit")) {
+      await tx.shipment.update({ where: { id: shipment.id }, data: scan });
+    }
+    if (!canAdvanceShipment(shipment.status, mapped)) {
+      // The out-of-order case: a delivered parcel must not revert to in-transit.
+      await tx.webhookEvent.update({
+        where: { providerEventId: event.providerEventId },
+        data: {
+          processedAt: new Date(),
+          ignoredReason: `would move ${shipment.status} -> ${mapped}, which is not forward`,
+        },
+      });
+      return { applied: false, reason: "out-of-order", shipmentStatus: shipment.status, queued: [] };
+    }
+
+    const parcels = shipment.order.shipments.filter(p => p.status !== "declined");
+    const queued: string[] = [];
     const changed = await tx.shipment.updateMany({
       where: { id: shipment.id, status: { notIn: ["declined", "delivered"] } },
       data: {
         status: mapped,
+        ...scan,
+        ...(mapped === "delivered" && { nextTrackingAt: null }),
         ...(mapped === "delivered" && { deliveredAt: event.occurredAt }),
         ...(event.carrier ? { carrier: event.carrier } : {}),
         ...(event.trackingNumber ? { trackingNumber: event.trackingNumber } : {}),
@@ -125,7 +124,7 @@ export async function handleTrackingEvent(event: TrackingEvent): Promise<HandleR
 
     if (!changed.count) {
       await tx.webhookEvent.update({ where: { providerEventId: event.providerEventId }, data: { processedAt: new Date(), ignoredReason: "Parcel was already delivered or declined" } });
-      return false;
+      return { applied: false, reason: "out-of-order", queued: [] };
     }
     const statuses = parcels.map((p) => (p.id === shipment.id ? mapped : p.status));
     const nextOrder = deriveOrderStatus(statuses, shipment.order.status);
@@ -133,100 +132,19 @@ export async function handleTrackingEvent(event: TrackingEvent): Promise<HandleR
       await tx.order.update({ where: { id: shipment.orderId }, data: { status: nextOrder } });
     }
 
-    // NTF-2 — one email per parcel per state, enforced by the dedupe key.
-    if (mapped === "picked_up") {
-      const template = shippedTemplateFor(index, total);
-      const ctx = {
-        orderRef,
-        parcelLabel,
-        carrier: event.carrier ?? shipment.carrier ?? "",
-        trackingNumber: event.trackingNumber ?? shipment.trackingNumber ?? "",
-        items: itemsFor(shipment.items, shipment.store.name),
-      };
-      if (
-        await enqueue(tx, {
-          channel: "email",
-          template,
-          recipient: shipment.order.buyer.email,
-          subject: subjectFor(template, ctx),
-          body: await renderEmail(template, ctx),
-          dedupeKey: `email:shipped:${shipment.id}`,
-          orderId: shipment.orderId,
-          shipmentId: shipment.id,
-        })
-      ) {
-        queued.push(template);
-      }
-    }
-
-    // A chilled parcel is told immediately and on its own, the moment it
-    // lands — independent of the other parcels, because the whole-order
-    // delivered email may be days away and food left on a doorstep does not
-    // wait for it. This is the one delivery notice that is per parcel.
-    if (mapped === "delivered" && shipment.temperatureClass !== "ambient") {
-      const ctx = {
-        orderRef,
-        parcelLabel,
-        items: itemsFor(shipment.items, shipment.store.name),
-      };
-      if (
-        await enqueue(tx, {
-          channel: "email",
-          template: "chilled-parcel-delivered",
-          recipient: shipment.order.buyer.email,
-          subject: subjectFor("chilled-parcel-delivered", ctx),
-          body: await renderEmail("chilled-parcel-delivered", ctx),
-          dedupeKey: `email:chilled-delivered:${shipment.id}`,
-          orderId: shipment.orderId,
-          shipmentId: shipment.id,
-        })
-      ) {
-        queued.push("chilled-parcel-delivered");
-      }
-    }
-
-    // Delivered is an order-level email: it fires once, when the last parcel
-    // lands, not once per parcel.
-    if (mapped === "delivered" && statuses.every((s) => s === "delivered")) {
-      const ctx = {
-        orderRef,
-        items: shipment.order.shipments.flatMap(() => []) as EmailItem[],
-      };
-      const all = await tx.shipmentItem.findMany({ where: { shipment: { orderId: shipment.orderId } } });
-      ctx.items = all.map((i) => ({
-        name: i.nameSnapshot,
-        subtitle: i.packSizeSnapshot,
-        lineTotal: money(i.lineTotalCents),
-        quantityLine: `${i.quantity} × ${money(i.unitPriceCents)}`,
+    if (mapped === "delivered" || mapped === "picked_up" || mapped === "in_transit") {
+      queued.push(...await queueOrderEmails(tx, shipment.orderId, {
+        type: mapped === "delivered" ? "delivered" : "shipped", shipmentId: shipment.id,
       }));
-      if (
-        await enqueue(tx, {
-          channel: "email",
-          template: "delivered",
-          recipient: shipment.order.buyer.email,
-          subject: subjectFor("delivered", ctx),
-          body: await renderEmail("delivered", ctx),
-          dedupeKey: `email:delivered:${shipment.orderId}`,
-          orderId: shipment.orderId,
-        })
-      ) {
-        queued.push("delivered");
-      }
     }
 
     await tx.webhookEvent.update({
       where: { providerEventId: event.providerEventId },
       data: { processedAt: new Date() },
     });
-    return true;
+    const after = await tx.order.findUnique({ where: { id: shipment.orderId } });
+    return { applied: true, shipmentStatus: mapped, orderStatus: after?.status, queued };
   });
-
-  if (!applied) {
-    const current = await prisma.shipment.findUnique({ where: { id: shipment.id }, select: { status: true } });
-    return { applied: false, reason: "out-of-order", shipmentStatus: current?.status, queued: [] };
-  }
-  const after = await prisma.order.findUnique({ where: { id: shipment.orderId } });
-  return { applied: true, shipmentStatus: mapped, orderStatus: after?.status, queued };
 }
 
 /**
@@ -237,36 +155,8 @@ export async function queueOrderConfirmation(
   tx: Parameters<typeof enqueue>[0],
   orderId: string,
 ): Promise<string | null> {
-  // Read through `tx`, not the global client. The order was created inside
-  // this same uncommitted transaction, so a global read cannot see it yet and
-  // would silently queue nothing — which is exactly how the confirmation
-  // email went missing the first time this ran.
-  const order = await tx.order.findUnique({
-    where: { id: orderId },
-    include: { buyer: true, shipments: { include: { items: true, store: true } } },
-  });
-  if (!order) return null;
-
-  const hasChilled = order.shipments.some((s) => s.temperatureClass !== "ambient");
-  const template = hasChilled ? "order-confirmed" : "order-confirmed-no-chilled";
-  const orderRef = orderRefFor(order.id);
-  const ctx = {
-    orderRef,
-    parcelLabel: order.shipments.length > 1 ? `Parcel 1 of ${order.shipments.length}` : null,
-    paymentMethod: "card on file",
-    items: order.shipments.flatMap((s) => itemsFor(s.items, s.store.name)),
-  };
-
-  const ok = await enqueue(tx, {
-    channel: "email",
-    template,
-    recipient: order.buyer.email,
-    subject: subjectFor(template, ctx),
-    body: await renderEmail(template, ctx),
-    dedupeKey: `email:confirmed:${order.id}`,
-    orderId: order.id,
-  });
-  return ok ? template : null;
+  const queued = await queueOrderEmails(tx, orderId, { type: "confirmed" });
+  return queued.find(template => template.startsWith("order-confirmed")) ?? null;
 }
 
 /**
@@ -338,7 +228,7 @@ export async function queueReportReceived(
   },
 ): Promise<boolean> {
   const template = args.kind === "item" ? "report-received-item" : "report-received-parcel";
-  const ctx = { orderRef: orderRefFor(args.orderId), reportRef: args.reportRef, items: args.items };
+  const ctx = { orderId: args.orderId, orderRef: orderRefFor(args.orderId), reportRef: args.reportRef, items: args.items };
   return enqueue(tx, {
     channel: "email",
     template,
@@ -369,10 +259,11 @@ export async function queueRefundIssued(
   },
 ): Promise<boolean> {
   const ctx = {
+    orderId: args.orderId,
     orderRef: orderRefFor(args.orderId),
     reportRef: args.reportRef,
     paymentMethod: "your original payment method",
-    refundAmount: money(args.amountCents),
+    refundAmount: `$${(args.amountCents / 100).toFixed(2)}`,
     items: args.items,
   };
   return enqueue(tx, {

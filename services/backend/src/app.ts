@@ -1,3 +1,4 @@
+import { easyPostWebhook } from "./shipping/easyPostTracking.js";
 import Fastify, { type FastifyInstance } from "fastify";
 import cors from "@fastify/cors";
 import { fastifyTRPCPlugin } from "@trpc/server/adapters/fastify";
@@ -27,6 +28,7 @@ export async function buildServer(opts: { logger?: boolean; readStorefrontPage?:
   });
 
   registerPhotoRoute(server);
+  await server.register(easyPostWebhook);
   await server.register(stripeRefundWebhook);
   return server;
 }

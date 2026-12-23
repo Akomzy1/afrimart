@@ -42,7 +42,7 @@ type OwnClaim = ClaimView & { orderId: string; shipmentId: string | null; status
 async function claimsFor(buyerId: string, orderIds: string[]): Promise<OwnClaim[]> {
   if (!orderIds.length) return [];
   const claims = await prisma.refundClaim.findMany({
-    where: { buyerId, orderId: { in: orderIds } },
+    where: { buyerId, orderId: { in: orderIds }, status: { not: "superseded" } },
     include: { items: { select: { shipmentItemId: true } } },
     orderBy: { createdAt: "desc" },
   });
@@ -59,6 +59,7 @@ export function toOrderView(order: OrderRow, claims: OwnClaim[]) {
     totalCents: order.totalCents,
     shippingCents: order.shippingCents,
     taxCents: order.taxCents,
+    cancellation: claims.find(c => c.orderId === order.id && c.reason === "order_cancelled") ?? null,
     parcels: order.shipments.map((s) => {
       const mine = claims.filter((c) => c.shipmentId === s.id);
       // A declined report no longer holds its items, so they can be reported again.
@@ -74,6 +75,9 @@ export function toOrderView(order: OrderRow, claims: OwnClaim[]) {
         temperatureClass: s.temperatureClass,
         carrier: s.carrier,
         trackingNumber: s.trackingNumber,
+        trackingUrl: s.trackingUrl,
+        carrierStatus: s.carrierStatus,
+        testTracking: Boolean(s.easyPostTrackerId),
         estimatedDelivery: s.estimatedDelivery,
         /** The seller has photographed and sealed the box. */
         packed: s.packingPhotoUrl !== null,

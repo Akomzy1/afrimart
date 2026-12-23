@@ -1,7 +1,9 @@
+import { fulfilmentReasons, settleUnfulfilled } from "./unfulfilled.js";
 import { offsetRefund } from "./fullOrderRefund.js";
 import { prisma } from "../db.js";
 import type Stripe from "stripe";
 import { confirmedRefund, refundIssuer, type RefundReceipt } from "../payments/refunds.js";
+import { queueOrderEmails } from "../notifications/orderEmails.js";
 import { queueRefundIssued } from "../notifications/pipeline.js";
 import { drain } from "../notifications/outbox.js";
 import { claimRef } from "./claims.js";
@@ -62,7 +64,9 @@ async function recordReceipt(claim: Claim, receipt: RefundReceipt) {
       data: { refundedAt: receipt.issuedAt, refundId: receipt.refundId },
     });
     if (marked.count === 0) return false;
-    if (claim.fullOrder) await offsetRefund(tx, claim.id);
+    if (fulfilmentReasons.includes(claim.reason)) await settleUnfulfilled(tx, claim);
+    else if (claim.fullOrder) await offsetRefund(tx, claim.id);
+    await queueOrderEmails(tx, claim.orderId, { type: "refund", claimId: claim.id, shipmentId: claim.shipmentId, fullOrder: claim.fullOrder });
     await queueRefundIssued(tx, {
       claimId: claim.id,
       orderId: claim.orderId,

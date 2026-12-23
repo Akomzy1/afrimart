@@ -26,6 +26,7 @@
     "e2e:onboarding": "node --env-file=services/backend/.env --import tsx tools/browser/onboarding.e2e.ts"
   },
   "devDependencies": {
+    "playwright-core": "1.66.1",
     "turbo": "latest",
     "typescript": "^5.6.0"
   },

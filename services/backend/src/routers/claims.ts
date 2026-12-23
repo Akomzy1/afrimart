@@ -1,3 +1,4 @@
+import { fulfilmentReasons } from "../quality/unfulfilled.js";
 import { checkOrderRefund } from "../quality/fullOrderRefund.js";
 import { z } from "zod";
 import { TRPCError } from "@trpc/server";
@@ -32,7 +33,7 @@ const NOTE = z.string().trim().max(500).optional();
 /** Claims this buyer has made inside the abuse window (QC-9). */
 async function priorClaims(buyerId: string): Promise<number> {
   const since = new Date(Date.now() - REFUND_CLAIM_WINDOW_DAYS * 86_400_000);
-  return prisma.refundClaim.count({ where: { buyerId, createdAt: { gte: since } } });
+  return prisma.refundClaim.count({ where: { buyerId, reason: { notIn: fulfilmentReasons }, createdAt: { gte: since } } });
 }
 
 async function ownParcel(buyerId: string, shipmentId: string) {
@@ -41,7 +42,16 @@ async function ownParcel(buyerId: string, shipmentId: string) {
     include: { items: true, order: { include: { buyer: true } } },
   });
   if (!shipment) throw new TRPCError({ code: "NOT_FOUND", message: "We couldn't find that parcel." });
+  if (shipment.order.status === "cancelled") throw new TRPCError({ code: "BAD_REQUEST", message: "This order has been cancelled." });
   return shipment;
+}
+
+// Recheck after locking the order. A cancellation or a seller decline
+// can commit while the buyer is uploading evidence or the report is assessed.
+async function ownActiveParcel(tx: import("@prisma/client").Prisma.TransactionClient, id: string) {
+  if (!await tx.shipment.count({ where: { id, status: { not: "declined" }, order: { status: { not: "cancelled" } } } })) {
+    throw new TRPCError({ code: "CONFLICT", message: "Refresh this order to see the latest refund review." });
+  }
 }
 
 const money = (cents: number) => `$${(cents / 100).toFixed(2)}`;
@@ -109,6 +119,7 @@ export const claimsRouter = router({
       const claim = await prisma.$transaction(async (tx) => {
         await tx.$queryRaw`SELECT id FROM "Order" WHERE id = ${shipment.orderId} FOR UPDATE`;
         await checkOrderRefund(tx, shipment.orderId);
+        await ownActiveParcel(tx, shipment.id);
         const created = await tx.refundClaim.create({
           data: {
             buyerId: ctx.buyerId,
@@ -197,6 +208,7 @@ export const claimsRouter = router({
       const claim = await prisma.$transaction(async (tx) => {
         await tx.$queryRaw`SELECT id FROM "Order" WHERE id = ${shipment.orderId} FOR UPDATE`;
         await checkOrderRefund(tx, shipment.orderId);
+        await ownActiveParcel(tx, shipment.id);
         const created = await tx.refundClaim.create({
           data: {
             buyerId: ctx.buyerId,

@@ -22,6 +22,8 @@ const money = (cents: number) => `$${(cents / 100).toFixed(2)}`;
 const when = (d: Date | string) => new Date(d).toLocaleString("en-US", { dateStyle: "medium", timeStyle: "short" });
 
 const REASON: Record<string, string> = {
+  order_cancelled: "Order cancelled",
+  seller_declined: "Seller declined parcel",
   damaged: "Damaged",
   spoiled: "Spoiled or expired",
   wrong_item: "Not as described",
@@ -55,11 +57,10 @@ export function Claims({ canResolve }: { canResolve: boolean }) {
 
   return (
     <div className="op-sec">
-      <h2>Buyer reports</h2>
+      <h2>Refund reviews</h2>
       <p className="lede">
-        QC-3 — reports of items that arrived wrong or parcels that did not arrive. A parcel that never arrived and
-        anything flagged for a closer look waits here for a person. Approving one refunds the buyer; then say where the
-        cost is recovered from. A &ldquo;missing from the box&rdquo; report is judged against the seller&apos;s packing
+        Cancellations and seller declines appear here alongside buyer reports. Confirm the amount before issuing a refund.
+        For buyer reports, select who covers the cost.         A &ldquo;missing from the box&rdquo; report is judged against the seller&apos;s packing
         photo, shown beside the buyer&apos;s.
       </p>
 
@@ -194,6 +195,7 @@ function ClaimTable({
         {rows.map((c) => {
           const full = c.fullOrderAmountCents != null && fullAmount[c.id] === c.fullOrderAmountCents;
           const refundAmount = full ? c.fullOrderAmountCents! : c.amountCents;
+          const unfulfilled = c.reason === "seller_declined" || c.reason === "order_cancelled";
           const chosen = target[c.id] ?? (c.recoveryTarget as Target | null) ?? "seller";
           return (
             <tr key={c.id}>
@@ -205,7 +207,7 @@ function ClaimTable({
               <td>
                 <span className="op-pill warn">{REASON[c.reason] ?? c.reason}</span>
                 <div className="muted">
-                  {c.kind === "parcel"
+                  {c.reason === "order_cancelled" ? "Remaining order charge" : c.kind === "parcel"
                     ? `Parcel from ${c.storeName ?? "the seller"} · now ${c.parcelStatus ?? "unknown"}`
                     : c.items.map((i) => `${i.name} ×${i.quantity}`).join(", ")}
                 </div>
@@ -223,7 +225,8 @@ function ClaimTable({
                   </select>
                 ) : <strong>{money(c.amountCents)}</strong>}
                 {full && <div className="muted">Includes shipping and tax</div>}
-                {c.fullOrder && <div className="muted">Full order. Reported goods {money(c.reportedAmountCents)}</div>}
+                {unfulfilled && <div className="muted">Includes applicable shipping and tax</div>}
+                {c.fullOrder && !unfulfilled && <div className="muted">Full order. Reported goods {money(c.reportedAmountCents)}</div>}
                 {c.fullOrder && c.refundedAt && c.remainingRecoveryCents !== null && <>
                   <div>From seller payout {money(c.payoutOffsetCents)}</div>
                   {c.recoveredCents > c.payoutOffsetCents && <div>Recovered separately {money(c.recoveredCents - c.payoutOffsetCents)}</div>}
@@ -231,7 +234,9 @@ function ClaimTable({
                 </>}
               </td>
               <td>
-                {canResolve ? (
+                {unfulfilled ? (
+                  <span className="muted">Remove unfulfilled goods from unpaid seller earnings. AfriMart covers the balance.</span>
+                ) : canResolve ? (
                   <>
                     <select className="op-select" value={chosen} onChange={(e) => setTarget((t) => ({ ...t, [c.id]: e.target.value as Target }))}>
                       <option value="seller">seller</option>
@@ -272,7 +277,8 @@ function ClaimTable({
                           resolve.mutate({
                             claimId: c.id,
                             decision: "approve",
-                            recoveryTarget: chosen,
+                            recoveryTarget: unfulfilled ? "platform" : chosen,
+                            ...(unfulfilled ? { expectedRefundCents: c.amountCents } : {}),
                             ...(full ? { fullOrder: true, expectedRefundCents: refundAmount } : {}),
                             recoveredCents: recovered[c.id] === undefined ? (full || c.fullOrder ? undefined : c.recoveredCents) : Math.round(Number(recovered[c.id]) * 100),
                             note: note[c.id]?.trim() || undefined,

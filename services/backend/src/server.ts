@@ -1,3 +1,5 @@
+import { runEmailWorker } from "./notifications/outbox.js";
+import { runTrackingWorker } from "./shipping/easyPostTracking.js";
 import { runExtractionWorker } from "./catalogue/worker.js";
 import { runShelfRetention } from "./catalogue/photoRetention.js";
 import { buildServer } from "./app.js";
@@ -12,9 +14,11 @@ assertPhotoSigningConfigured();
 const server = await buildServer();
 const extraction = new AbortController();
 void runShelfRetention(extraction.signal);
+const tracking = runTrackingWorker(extraction.signal);
 const alerts = runMerchantAlertWorker(extraction.signal);
+const emails = runEmailWorker(extraction.signal);
 if (process.env.SHELF_EXTRACTION_ENABLED === "yes") void runExtractionWorker(extraction.signal);
-server.addHook("onClose", async () => { extraction.abort(); await alerts; });
+server.addHook("onClose", async () => { extraction.abort(); await Promise.all([alerts, tracking, emails]); });
 const port = Number(process.env.PORT ?? 4000);
 
 server

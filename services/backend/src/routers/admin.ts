@@ -1,3 +1,5 @@
+import { queueOrderEmails } from "../notifications/orderEmails.js";
+import { fulfilmentReasons, requestRefundReview } from "../quality/unfulfilled.js";
 import { checkOrderRefund, offsetRefund, remainingOrderCharge } from "../quality/fullOrderRefund.js";
 import { releaseReservations } from "../catalogue/delivery.js";
 import { z } from "zod";
@@ -308,7 +310,7 @@ export const adminRouter = router({
         throw new TRPCError({ code: "CONFLICT", message: "Another store already signs in with that number." });
       }
       return prisma.$transaction(async (tx) => {
-        await tx.store.update({ where: { id: input.id }, data: { ownerPhone: phone, ownerPhoneVerifiedAt: null, ownerPhoneVersion: { increment: 1 } } });
+        await tx.store.update({ where: { id: input.id }, data: { ownerPhone: phone, ownerPhoneVerifiedAt: null, orderEmail: null, ownerPhoneVersion: { increment: 1 } } });
         await tx.onboardingInvite.updateMany({ where: { storeId: input.id, consumedAt: null }, data: { consumedAt: new Date() } });
         const ended = await tx.userSession.updateMany({ where: { storeId: input.id, revokedAt: null }, data: { revokedAt: new Date() } });
         await writeAudit(tx, ctx.staff, {
@@ -390,7 +392,7 @@ export const adminRouter = router({
   fulfilment: staffProcedure("fulfilment:read").query(async () => {
     const cutoff = new Date(Date.now() - STUCK_ORDER_HOURS * 3600_000);
     const shipments = await prisma.shipment.findMany({
-      where: { status: { notIn: ["delivered"] } },
+      where: { status: { notIn: ["delivered"] }, order: { status: { not: "cancelled" } } },
       include: {
         store: true,
         items: true,
@@ -435,9 +437,19 @@ export const adminRouter = router({
         const shipment = await prisma.shipment.findUnique({ where: { id: input.shipmentId } });
         if (!shipment) throw new TRPCError({ code: "NOT_FOUND", message: "No such shipment." });
         return prisma.$transaction(async (tx) => {
+          await tx.$queryRaw`SELECT id FROM "Order" WHERE id = ${shipment.orderId} FOR UPDATE`;
+          const current = await tx.order.findUniqueOrThrow({ where: { id: shipment.orderId } });
+          if (current.status === "cancelled") return current;
+          const parcels = await tx.shipment.findMany({ where: { orderId: current.id }, select: { status: true } });
+          const dispatched = parcels.some(s => !["pending", "label_created", "declined"].includes(s.status));
+          if (dispatched && parcels.length > 1) {
+            throw new TRPCError({ code: "CONFLICT", message: "A parcel has already shipped. Review the affected parcel separately." });
+          }
+          if (!dispatched) await requestRefundReview(tx, current.id);
           const order = await tx.order.update({ where: { id: shipment.orderId }, data: { status: "cancelled" } });
           await releaseReservations(tx, { orderId: order.id, status: { in: ["pending", "label_created", "declined"] } });
           await tx.shipmentPickup.updateMany({ where: { shipment: { orderId: order.id } }, data: { state: "cancelled" } });
+          await queueOrderEmails(tx, order.id, { type: "cancelled" });
           return order;
         });
       }
@@ -446,13 +458,16 @@ export const adminRouter = router({
       return prisma.$transaction(async (tx) => {
         const [order] = await tx.$queryRaw<{ status: string }[]>`
           SELECT o."status" FROM "Order" o JOIN "Shipment" s ON s."orderId" = o."id"
-          WHERE s."id" = ${input.shipmentId} FOR SHARE OF o`;
+          WHERE s."id" = ${input.shipmentId} FOR UPDATE OF o`;
         if (order?.status === "cancelled") throw new TRPCError({ code: "CONFLICT", message: "This order has been cancelled." });
         const where = { id: input.shipmentId };
         await tx.shipment.updateMany({ where: { ...where, status: { not: "declined" } }, data: { status } });
         const shipment = await tx.shipment.findUnique({ where });
         if (!shipment) throw new TRPCError({ code: "NOT_FOUND", message: "No such shipment." });
         if (shipment.status === "declined") throw new TRPCError({ code: "CONFLICT", message: "The seller declined this parcel before packing." });
+        if (status !== "exception") await queueOrderEmails(tx, shipment.orderId, {
+          type: status === "delivered" ? "delivered" : "shipped", shipmentId: shipment.id,
+        });
         return shipment;
       });
     }),
@@ -863,7 +878,7 @@ export const adminRouter = router({
         note: c.note,
         amountCents: c.amountCents,
         fullOrder: c.fullOrder,
-        fullOrderAmountCents: c.status === "manual_review" ? remainingOrderCharge(paymentByOrder.get(c.orderId) ?? null,
+        fullOrderAmountCents: c.status === "manual_review" && !fulfilmentReasons.includes(c.reason) ? remainingOrderCharge(paymentByOrder.get(c.orderId) ?? null,
           decisions.filter(d => d.orderId === c.orderId), c.id) : null,
         reportedAmountCents: c.reportedAmountCents ?? c.amountCents,
         payoutOffsetCents: c.payoutOffsets.reduce((total, offset) => total + offset.amountCents, 0),
@@ -978,7 +993,22 @@ export const adminRouter = router({
           WHERE c.id = ${input.claimId} FOR UPDATE OF o`;
         const before = await tx.refundClaim.findUnique({ where: { id: input.claimId } });
         if (!before) throw new TRPCError({ code: "NOT_FOUND", message: "No such claim." });
-        const expand = input.fullOrder === true && !before.fullOrder;
+        if (before.status === "superseded") throw new TRPCError({ code: "CONFLICT", message: "A newer refund review replaced this one." });
+        const cancellation = before.reason === "order_cancelled";
+        const unfulfilled = fulfilmentReasons.includes(before.reason);
+        if (unfulfilled && (input.fullOrder && !cancellation || input.recoveredCents || (input.recoveryTarget && input.recoveryTarget !== "platform"))) {
+          throw new TRPCError({ code: "BAD_REQUEST", message: "Unfulfilled goods are removed from unpaid seller earnings automatically." });
+        }
+        if (unfulfilled && input.decision === "approve" && before.status === "manual_review") {
+          const payment = await tx.payment.findUnique({ where: { orderId: before.orderId } });
+          const claims = await tx.refundClaim.findMany({ where: { orderId: before.orderId } });
+          const available = remainingOrderCharge(payment, claims, before.id);
+          if (available === null || available < before.amountCents || (cancellation && available !== before.amountCents) ||
+              input.expectedRefundCents !== before.amountCents || input.recoveryTarget !== "platform") {
+            throw new TRPCError({ code: "CONFLICT", message: "Refresh the refund queue and confirm the remaining charge." });
+          }
+        }
+        const expand = (input.fullOrder === true || cancellation) && input.decision === "approve" && !before.fullOrder;
         let amountCents = before.amountCents;
         if (expand) {
           if (before.status !== "manual_review" || before.refundedAt || input.decision !== "approve") {

@@ -71,16 +71,18 @@ export const collectedPaymentStatuses = ["succeeded", "partially_refunded", "ref
 
 type PayoutParcel = {
   payoutId: string; orderStatus: string; paymentStatus: string | null; refundReview: boolean; deliveredAt: Date | null;
-  providerRefundedCents: number | null; issuedClaimCents: number; refundSyncPending: boolean;
+  declined?: boolean; providerRefundedCents: number | null; issuedClaimCents: number; refundSyncPending: boolean;
 };
 
 // A release locks its payment, order, and parcels until settlement commits. The finance
 // report reads the same rows for all unpaid payouts from a repeatable snapshot.
 export function unpaidPayoutParcels(db: Prisma.TransactionClient, lockPayoutId?: string) {
   return db.$queryRaw<PayoutParcel[]>`
-    SELECT p.id AS "payoutId", s."deliveredAt", o.status AS "orderStatus",
+    SELECT p.id AS "payoutId", s."deliveredAt", (s.status = 'declined') AS declined, o.status AS "orderStatus",
            pay.status AS "paymentStatus",
-           refunds."sellerHold" AS "refundReview",
+           (refunds."sellerHold" OR (s.status = 'declined' AND NOT EXISTS (
+             SELECT 1 FROM "RefundClaim" d WHERE d."shipmentId" = s.id AND d.reason = 'seller_declined' AND d."refundedAt" IS NOT NULL
+           ))) AS "refundReview",
            COALESCE(pay."providerRefundedCents", CASE WHEN pay.status = 'refunded' THEN pay."buyerChargeCents" END) AS "providerRefundedCents",
            refunds."issuedCents"::double precision AS "issuedClaimCents",
            (pay."refundSyncToken" IS NOT NULL OR
@@ -135,9 +137,11 @@ export function payoutAvailability(paidAt: Date | null, record: SellerRecord | u
   if (!paymentStatus || !collectedPaymentStatuses.includes(paymentStatus)) {
     return { blocked: true, label: "Awaiting payment", eligibleAt: null };
   }
-  if (parcels[0]!.refundReview || refundDiscrepancy(parcels[0])) {
+  if (parcels.some(p => p.refundReview || refundDiscrepancy(p))) {
     return { blocked: true, label: "Refund needs finance review", eligibleAt: null };
   }
+  parcels = parcels.filter(p => !p.declined);
+  if (!parcels.length) return { blocked: true, label: "Seller declined", eligibleAt: null };
   const deliveredAt = parcels.every((p) => p.deliveredAt)
     ? new Date(Math.max(...parcels.map((p) => p.deliveredAt!.getTime())))
     : null;

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { EasyPostRates } from "./easypost.js";
+import { checkoutCarrier, EasyPostRates } from "./easypost.js";
 import { route } from "../routing/engine.js";
 import { priceOrder } from "../routing/pricing.js";
 import type { CandidateListing } from "../routing/types.js";
@@ -32,6 +32,28 @@ test("checkout routing sends the seller origin and packed parcel, then passes th
   assert.equal(plan.parcels[0]?.carrier, "USPS");
   assert.equal(plan.parcels[0]?.service, "GroundAdvantage");
   assert.equal(priceOrder(plan, "TX").shippingCents, 820);
+});
+
+test("only designated local demo stores get estimates during a test-key pilot", async () => {
+  const gateway = new EasyPostRates("fixture", { seller: from }, to,
+    async () => new Response(null, { status: 503 }), new Set(["demo", "seller"]));
+  assert.ok((await gateway.rates({ ...spec, storeId: "demo" })).length > 0);
+  await assert.rejects(gateway.rates(spec), /temporarily unavailable/);
+  await assert.rejects(gateway.rates({ ...spec, storeId: "unknown" }), /not configured/);
+});
+
+test("demo estimates cannot be enabled with production credentials or in production", () => {
+  const original = process.env;
+  try {
+    process.env = { ...original, NODE_ENV: "development", DATABASE_URL: "", ALLOW_DEV_ONLY_STAND_INS: "",
+      EASYPOST_API_KEY: "not-a-test-key", EASYPOST_ORIGINS: JSON.stringify({ seller: from }), EASYPOST_DEMO_ESTIMATE_STORES: "demo" };
+    assert.throws(() => checkoutCarrier(to), /test key/);
+    process.env.EASYPOST_API_KEY = "EZTKfixture";
+    process.env.NODE_ENV = "production";
+    assert.throws(() => checkoutCarrier(to), /disabled/);
+  } finally {
+    process.env = original;
+  }
 });
 
 test("missing origins, provider outages and ineligible services do not produce a substitute price", async () => {

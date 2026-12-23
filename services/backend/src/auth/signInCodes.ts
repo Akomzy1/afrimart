@@ -58,16 +58,18 @@ const WRONG = "That code didn't work. Check it and try again, or ask for a new o
  */
 function canDeliver(kind: UserKind): boolean {
   const { email, sms } = getSenders();
-  return kind === "buyer" ? email.name !== "file" || isDevelopment() : sms.enabled;
+  return kind === "buyer" ? email.name !== "disabled" && (email.name !== "file" || isDevelopment()) : sms.enabled;
 }
 
-export type CodePurpose = "sign_in" | "store_onboarding";
+export type CodePurpose = "sign_in" | "store_onboarding" | "order_email";
 
-export async function requestSignInCode(input: { kind: UserKind; identifier: string; purpose?: CodePurpose }): Promise<void> {
+export async function requestSignInCode(input: { kind: UserKind; identifier: string; purpose?: CodePurpose; storeId?: string }): Promise<void> {
   const { kind, identifier, purpose = "sign_in" } = input;
   if (purpose === "store_onboarding" && kind !== "store") throw new Error("Onboarding codes are for stores only.");
 
-  if (!canDeliver(kind)) {
+  const orderEmail = purpose === "order_email";
+  if (orderEmail && (kind !== "store" || !input.storeId)) throw new Error("Order email requires a store");
+  if (!canDeliver(orderEmail ? "buyer" : kind)) {
     throw new TRPCError({
       code: "SERVICE_UNAVAILABLE",
       message: "We can't send sign-in codes right now. Please try again later.",
@@ -79,6 +81,12 @@ export async function requestSignInCode(input: { kind: UserKind; identifier: str
     // parallel requests could each pass the resend check and send multiple codes.
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`auth-code:${kind}:${identifier}`}))`;
     const now = Date.now();
+    if (orderEmail) {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${"order-email:" + input.storeId}))`;
+      const requests = await tx.authCode.count({ where: { purpose, storeIdAtIssue: input.storeId,
+        createdAt: { gte: new Date(now - 3600_000) } } });
+      if (requests >= SIGN_IN_CODES_PER_HOUR) throw new TRPCError({ code: "TOO_MANY_REQUESTS", message: "Try again in an hour." });
+    }
     const recent = await tx.authCode.findMany({
       where: { kind, identifier, createdAt: { gte: new Date(now - 3600_000) } },
       orderBy: { createdAt: "desc" },
@@ -94,11 +102,11 @@ export async function requestSignInCode(input: { kind: UserKind; identifier: str
     const code = String(randomInt(0, 1_000_000)).padStart(6, "0");
     const salt = randomBytes(12).toString("hex");
     const store = kind === "store"
-      ? await tx.store.findUnique({ where: { ownerPhone: identifier }, select: { id: true, ownerPhoneVersion: true } })
+      ? await tx.store.findUnique({ where: orderEmail ? { id: input.storeId! } : { ownerPhone: identifier }, select: { id: true, ownerPhoneVersion: true } })
       : null;
 
     // Asking again replaces the earlier code rather than leaving two live.
-    await tx.authCode.updateMany({ where: { kind, identifier, consumedAt: null }, data: { consumedAt: new Date() } });
+    await tx.authCode.updateMany({ where: { kind, ...(orderEmail ? { purpose, storeIdAtIssue: input.storeId } : { identifier }), consumedAt: null }, data: { consumedAt: new Date() } });
     await tx.authCode.create({
       data: { kind, identifier, purpose, storeIdAtIssue: store?.id, storePhoneVersion: store?.ownerPhoneVersion,
         salt, codeHash: hashCode(salt, code), expiresAt: new Date(now + SIGN_IN_CODE_MINUTES * 60_000) },
@@ -111,7 +119,11 @@ export async function requestSignInCode(input: { kind: UserKind; identifier: str
   // Only deliver to someone who can use it. A buyer address is always fine (the
   // account is made on first sign-in). Ordinary store sign-in needs a phone on
   // file; onboarding also accepts new numbers. Both share the same pacing.
-  if (kind === "store") {
+  if (orderEmail) {
+    await getSenders().email.send({ to: identifier, subject: "Confirm your AfriMart order email",
+      html: `<p>Use this code in the AfriMart merchant app to turn on order emails.</p><p><strong>${code}</strong></p>
+        <p>It expires in ${SIGN_IN_CODE_MINUTES} minutes. If you didn't request it, ignore this email. Don't share this code.</p>` });
+  } else if (kind === "store") {
     await getSenders().sms.send({
       to: identifier,
       body: `Your AfriMart code is ${code}. It works for ${SIGN_IN_CODE_MINUTES} minutes. If you didn't ask for it, ignore this message.`,
@@ -129,10 +141,11 @@ export async function requestSignInCode(input: { kind: UserKind; identifier: str
  * Checks and consumes a code, returning its store/phone binding so the caller
  * can safely resolve the owner. Every failure uses the same message.
  */
-export async function consumeSignInCode(input: { kind: UserKind; identifier: string; code: string; purpose?: CodePurpose }) {
+export async function consumeSignInCode(input: { kind: UserKind; identifier: string; code: string; purpose?: CodePurpose; storeId?: string }) {
   const { kind, identifier, purpose = "sign_in" } = input;
+  if (purpose === "order_email" && (kind !== "store" || !input.storeId)) throw new TRPCError({ code: "UNAUTHORIZED", message: WRONG });
   const live = await prisma.authCode.findFirst({
-    where: { kind, identifier, purpose, consumedAt: null, expiresAt: { gt: new Date() } },
+    where: { kind, identifier, purpose, ...(purpose === "order_email" && { storeIdAtIssue: input.storeId }), consumedAt: null, expiresAt: { gt: new Date() } },
     orderBy: { createdAt: "desc" },
   });
   if (!live) throw new TRPCError({ code: "UNAUTHORIZED", message: WRONG });

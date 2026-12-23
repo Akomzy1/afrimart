@@ -111,10 +111,11 @@ export interface ClaimLike {
  * gone — not a timer.
  */
 export function ClaimCard({ claim, what }: { claim: ClaimLike; what: string }) {
+  const fulfilmentRefund = claim.reason === "order_cancelled" || claim.reason === "seller_declined";
   const third = claim.stage === "declined" ? "Not approved" : "Refunded";
   const idx = claim.stage === "review" ? 1 : 2;
   const steps = [
-    { label: "Submitted", date: longDate(claim.createdAt) },
+    { label: fulfilmentRefund ? "Opened" : "Submitted", date: longDate(claim.createdAt) },
     { label: "Under review", date: "" },
     { label: third, date: "" },
   ];
@@ -122,18 +123,21 @@ export function ClaimCard({ claim, what }: { claim: ClaimLike; what: string }) {
     claim.stage === "refunded"
       ? `Refunded ${money(claim.amountCents)}`
       : claim.stage === "declined"
-        ? "We couldn't approve this report"
-        : "We're reviewing your report";
+        ? (fulfilmentRefund ? "Refund not approved" : "We couldn't approve this report")
+        : (fulfilmentRefund ? `Refund of ${money(claim.amountCents)} under review` : "We're reviewing your report");
   const note =
     claim.stage === "refunded"
       ? "Sent to your original payment method. It can take 5–10 business days to show, depending on your bank."
+      : fulfilmentRefund
+        ? (claim.stage === "declined" ? "Contact AfriMart with your order reference for help."
+          : "We opened this review automatically. Any approved refund goes to your original payment method.")
       : claim.stage === "declined"
         ? "If you think we've got this wrong, reply to the email we sent you and we'll look again."
         : "Once it's confirmed, we'll refund you promptly to your original payment method. We'll email you at each step.";
 
   return (
     <div className="claim" data-stage={claim.stage}>
-      <div className="eyebrow">Your report · {claim.ref}</div>
+      <div className="eyebrow">{fulfilmentRefund ? "Refund" : "Your report"} · {claim.ref}</div>
       <h3 className="serif">{title}</h3>
       <div className="what">{what}</div>
       <div className="ctrack">

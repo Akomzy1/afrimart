@@ -105,9 +105,9 @@ export default function AccountPage() {
           {orders.data && orders.data.length === 0 && <p className="od-note">No orders yet. When you place one, it shows up here.</p>}
           {orders.data?.map((order) => {
             const items = order.parcels.flatMap((p) => p.items);
-            const delivered = order.parcels.every((p) => p.status === "delivered");
+            const delivered = order.status === "delivered" || order.parcels.every((p) => p.status === "delivered");
             const hasDecline = order.parcels.some((p) => p.status === "declined");
-            const openReports = order.parcels.flatMap((p) => p.claims).filter((c) => c.stage === "review").length;
+            const openReports = (order.cancellation?.stage === "review" ? 1 : 0) + order.parcels.flatMap((p) => p.claims).filter((c) => c.stage === "review").length;
             const glyphs = items.slice(0, 4).map((i) => glyphForCategory(i.category));
             const count = items.reduce((n, i) => n + i.quantity, 0);
             return (
@@ -117,7 +117,7 @@ export default function AccountPage() {
                     {dayWord(order.placedAt)}
                     <span className="sub">Order № {order.ref}</span>
                   </div>
-                  <div className={`st ${delivered ? "done" : "transit"}`}>{hasDecline ? "Seller declined a parcel" : delivered ? "Delivered" : "On the way"}</div>
+                  <div className={`st ${delivered ? "done" : "transit"}`}>{order.status === "cancelled" ? "Cancelled" : hasDecline ? (delivered ? "Remaining items delivered" : "Seller declined a parcel") : delivered ? "Delivered" : order.parcels.some(p => p.status === "exception") ? "Delivery exception" : order.parcels.some(p => ["picked_up", "in_transit"].includes(p.status)) ? "On the way" : "Preparing"}</div>
                 </div>
                 <div className="thumbs">
                   {glyphs.map((g, i) => (
@@ -137,8 +137,8 @@ export default function AccountPage() {
                     {count} {count === 1 ? "item" : "items"} · <b>{money(order.totalCents)}</b>
                   </div>
                   <div className="ord-actions">
-                    {!delivered && !hasDecline && (
-                      <Link href="/orders" className="track">
+                    {order.status !== "cancelled" && !delivered && order.parcels.some(p => p.status !== "declined") && (
+                      <Link href={"/orders#" + order.orderId} className="track">
                         Track order
                       </Link>
                     )}

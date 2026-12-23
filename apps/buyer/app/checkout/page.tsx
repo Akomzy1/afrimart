@@ -94,7 +94,7 @@ export default function CheckoutPage() {
   const parcels = approved ? approved.parcels.map(p => ({
     key: p.storeId + p.temperatureClass, storeName: p.storeName, chilled: p.temperatureClass !== "ambient",
     arrivesInDays: p.transitDays, lineCount: p.lines.length,
-    service: [approved.shippingSource === "estimate" ? "Estimated service" : "", p.carrier, p.service].filter(Boolean).join(" "),
+    service: [p.shippingSource === "estimate" ? "Estimated service" : "", p.carrier, p.service].filter(Boolean).join(" "),
   })) : cart.parcels.map(p => ({ ...p, lineCount: p.lines.length, service: "" }));
   const count = items.reduce((sum, item) => sum + item.quantity, 0);
   const sellerCount = new Set(parcels.map(p => p.storeName)).size;

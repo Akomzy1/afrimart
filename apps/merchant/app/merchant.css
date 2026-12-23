@@ -30,6 +30,9 @@
 @media (min-width: 481px) {
   .mr-shell { box-shadow: 0 0 0 1px var(--line); min-height: 100vh; }
 }
+/* Keep the label and test notice visible while the packing list scrolls. */
+.mr-shell.mr-fulfilment { height: 100dvh; min-height: 0; }
+.mr-fulfilment > .mr-actionbar { max-height: 55dvh; overflow-y: auto; }
 .mr-scroll { flex: 1; min-height: 0; overflow-y: auto; }
 
 /* ---------- header ---------- */
@@ -574,6 +577,9 @@
 
 /* payouts in the AfriMart thread */
 .mr-thread .b-in.payout { display: block; }
+.mr-thread .mr-order-email { overflow-wrap: anywhere; }
+.mr-thread .mr-order-email summary { cursor: pointer; font-weight: 700; padding: 8px 0; }
+.mr-thread .mr-order-email p { margin: 6px 0 12px; }
 .mr-thread .payout form { display: grid; gap: 8px; }
 .mr-thread .payout .mr-bigbtn.ghost { color: var(--green); background: var(--card); margin-top: 6px; }
 .mr-thread .payout input { box-sizing: border-box; width: 100%; min-width: 0; min-height: 44px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--card); color: var(--ink); font: inherit; }

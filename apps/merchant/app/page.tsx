@@ -153,7 +153,7 @@ function MerchantAppInner() {
     const readyToShip = allPacked && open.photoUrl !== null;
 
     return (
-      <div className="mr-shell">
+      <div className="mr-shell mr-fulfilment">
         <div className="mr-header">
           <button type="button" className="back" onClick={() => setOpenId(null)} aria-label="Back to orders">
             <ChevronLeftIcon />
@@ -167,7 +167,7 @@ function MerchantAppInner() {
               <div className="k">{open.status === "new" ? "New order" : open.status === "ready" ? "Ready for pickup" : "Packing"}</div>
               <div className="buyer">{open.buyer}</div>
               <div className="items">
-                {itemCount} items · {open.ref}
+                {itemCount} {itemCount === 1 ? "item" : "items"} · {open.ref}
               </div>
             </div>
             <div className="r">
@@ -180,7 +180,7 @@ function MerchantAppInner() {
             <>
               {open.status === "new" && <div className="mr-acceptnote">
                 <p className="eyebrow">One order</p>
-                <h3 className="serif">{itemCount} items to pack</h3>
+                <h3 className="serif">{itemCount} {itemCount === 1 ? "item" : "items"} to pack</h3>
                 <p>Accept to start — we&apos;ll prepare the label.</p>
               </div>}
               <div className="mr-itemlist">
@@ -253,7 +253,7 @@ function MerchantAppInner() {
 
         <div className="mr-actionbar">
           {open.status === "new" ? (
-            <NewOrderActions key={open.id} order={open} accepting={acceptJob.isPending}
+            <NewOrderActions error={acceptJob.variables?.shipmentId === open.id ? acceptJob.error?.message : undefined} key={open.id} order={open} accepting={acceptJob.isPending}
               onAccept={() => update(open.id, { status: "packing", step: 0 })} />
           ) : open.status === "ready" || open.step === 0 ? (
             <ShippingLabel key={open.id} shipmentId={open.id}
@@ -336,7 +336,8 @@ function MerchantAppInner() {
       </div>
 
       <div className="mr-scroll">
-        {tab === "orders" && <OrdersInbox orders={orders} onOpen={setOpenId} onAccept={(id) => update(id, { status: "packing", step: 0 })} />}
+        {tab === "orders" && acceptJob.error && <p role="alert">{acceptJob.error.message}</p>}
+        {tab === "orders" && <OrdersInbox accepting={acceptJob.isPending} orders={orders} onOpen={setOpenId} onAccept={(id) => update(id, { status: "packing", step: 0 })} />}
         {tab === "camera" && <CameraSurface hasReview={Boolean(store?.hasShelfReview)} canFilm={Boolean(store?.canFilmShelves)} onListed={() => setSub("listed")} onDelivery={() => setSub("delivery")} onAvailability={() => setSub("availability")} />}
         {tab === "messages" && (
           <MessagesSurface
@@ -430,7 +431,7 @@ function PickupNotice({ pickup }: { pickup: NonNullable<MerchantOrder["pickup"]>
     {format.formatRange(new Date(pickup.windowStart), new Date(pickup.windowEnd))}</p>;
 }
 
-function NewOrderActions({ order, accepting, onAccept }: { order: MerchantOrder; accepting: boolean; onAccept: () => void }) {
+function NewOrderActions({ order, accepting, onAccept, error }: { error?: string; order: MerchantOrder; accepting: boolean; onAccept: () => void }) {
   const [editing, setEditing] = useState(false);
   const [reason, setReason] = useState("");
   const utils = trpc.useUtils();
@@ -455,16 +456,17 @@ function NewOrderActions({ order, accepting, onAccept }: { order: MerchantOrder;
     );
   }
   return <>
+    {error && <p role="alert">{error}</p>}
     <button type="button" className="mr-bigbtn accent" disabled={accepting} onClick={onAccept}>
-      <CheckIcon strokeWidth={2.6} /> Accept order
+      <CheckIcon strokeWidth={2.6} /> {accepting ? "Preparing label…" : "Accept order"}
     </button>
     <button type="button" className="mr-secondary" disabled={accepting} onClick={() => setEditing(true)}>Decline order</button>
   </>;
 }
 
 function OrdersInbox({
-  orders, onOpen, onAccept,
-}: { orders: MerchantOrder[]; onOpen: (id: string) => void; onAccept: (id: string) => void }) {
+  orders, onOpen, onAccept, accepting,
+}: { accepting: boolean; orders: MerchantOrder[]; onOpen: (id: string) => void; onAccept: (id: string) => void }) {
   const fresh = orders.filter((o) => o.status === "new");
   const working = orders.filter((o) => o.status === "packing");
   const done = orders.filter((o) => o.status === "ready");
@@ -492,7 +494,7 @@ function OrdersInbox({
                   <div className="ago">{o.ago}</div>
                 </div>
               </button>
-              <button type="button" className="accept" onClick={() => onAccept(o.id)}>
+              <button type="button" className="accept" disabled={accepting} onClick={() => onAccept(o.id)}>
                 <CheckIcon strokeWidth={2.6} /> Accept
               </button>
             </div>

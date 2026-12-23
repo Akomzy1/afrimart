@@ -99,6 +99,8 @@ model Store {
   payoutAccountId       String?
   /// Contact email used for the original Stripe recipient creation request.
   payoutSetupEmail      String?
+  /// Only set after the owner confirms a code sent to this address.
+  orderEmail            String?
   listings              Listing[]
   deliveryReceipts      DeliveryReceipt[]
   shipments             Shipment[]
@@ -276,6 +278,12 @@ model Shipment {
   carrier           String?
   trackingNumber    String?
   labelUrl          String?
+  easyPostShipmentId String?          @unique
+  easyPostTrackerId  String?          @unique
+  trackingUrl        String?
+  carrierStatus      String?
+  carrierUpdatedAt   DateTime?
+  nextTrackingAt     DateTime?
   status            ShipmentStatus    @default(pending)
   /// Confirmed delivery time used to start the payout hold for this parcel.
   deliveredAt       DateTime?
@@ -289,6 +297,8 @@ model Shipment {
   items             ShipmentItem[]
   createdAt         DateTime          @default(now())
   updatedAt         DateTime          @updatedAt
+
+  @@index([nextTrackingAt])
 }
 
 enum PickupState {

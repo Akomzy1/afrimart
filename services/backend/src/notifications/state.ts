@@ -73,6 +73,8 @@ export function deriveOrderStatus(
   if (current === "cancelled") return "cancelled";
   if (!shipmentStatuses.length) return current;
 
+  shipmentStatuses = shipmentStatuses.filter(s => s !== "declined");
+  if (!shipmentStatuses.length) return "cancelled";
   if (shipmentStatuses.every((s) => s === "delivered")) return "delivered";
   if (shipmentStatuses.every((s) => shipmentRank(s) >= shipmentRank("picked_up"))) return "shipped";
   if (shipmentStatuses.some((s) => shipmentRank(s) >= shipmentRank("picked_up"))) return "shipped";

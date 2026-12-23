@@ -14,16 +14,27 @@ const rate = z.object({
   est_delivery_days: z.number().int().nonnegative().nullable().optional(),
 });
 
-function usAddress(value: AddressInput) {
+export function usAddress(value: AddressInput) {
   return { street1: value.street, city: value.city, state: value.state.toUpperCase(), zip: value.zip, country: "US" };
 }
 
 /** The stateless endpoint rates the packed parcel without buying postage. */
 export class EasyPostRates extends LocalCarrierGateway {
   constructor(private key: string, private origins: Record<string, AddressInput>, private destination: AddressInput,
-    private request: typeof fetch = fetch) { super(); }
+    private request: typeof fetch = fetch, private demoStores: ReadonlySet<string> = new Set()) { super(); }
+
+  // Only explicitly selected demo stores keep estimates during a local pilot.
+  // A configured origin always uses EasyPost, including after a provider error.
+  usesEstimate(storeId: string) {
+    return this.demoStores.has(storeId) && !Object.hasOwn(this.origins, storeId);
+  }
+
+  originFor(storeId: string) {
+    return this.origins[storeId];
+  }
 
   override async rates(spec: ParcelSpec): Promise<RateQuote[]> {
+    if (spec.storeId && this.usesEstimate(spec.storeId)) return super.rates(spec);
     const origin = spec.storeId && this.origins[spec.storeId];
     if (!origin) throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Shipping is not configured for this seller." });
     const { lengthIn: length, widthIn: width, heightIn: height } = spec.dimensions;
@@ -73,5 +84,10 @@ export function checkoutCarrier(destination: AddressInput, estimateOnly = false)
   let origins: Record<string, AddressInput>;
   try { origins = z.record(address).parse(JSON.parse(process.env.EASYPOST_ORIGINS || "{}")); }
   catch { throw new TRPCError({ code: "PRECONDITION_FAILED", message: "The seller shipping configuration is invalid." }); }
-  return new EasyPostRates(key, origins, to.data);
+  const demoStores = new Set(process.env.EASYPOST_DEMO_ESTIMATE_STORES?.split(",").map(id => id.trim()).filter(Boolean));
+  if (demoStores.size) {
+    assertDevOnlyAllowed();
+    if (!key.startsWith("EZTK")) throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Demo store estimates require an EasyPost test key." });
+  }
+  return new EasyPostRates(key, origins, to.data, fetch, demoStores);
 }
